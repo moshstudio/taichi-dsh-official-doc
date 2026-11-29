@@ -54,7 +54,6 @@ const entries = [
   ['issueMetaBare', '{n} 个问题', '{n} issues'],
 
   ['workspaceTitle', '公文智能校审工作台', 'Official document workspace'],
-  ['workspaceDesc', '上传、套用模板，并查看最近校审结果。', 'Upload, apply a template, and open recent reviews.'],
   ['overview', '数据概览', 'Overview'],
   ['statDocs', '文档总数', 'Documents'],
   ['statChecks', '校审次数', 'Checks'],
@@ -73,7 +72,6 @@ const entries = [
   ['goUpload', '去上传', 'Upload'],
 
   ['processTitle', '文档处理', 'Documents'],
-  ['processDesc', '上传 .docx，选择文种后开始格式检查。', 'Upload a .docx, pick a type, then run a format check.'],
   ['uploadDoc', '上传文档', 'Upload'],
   ['dropTitle', '拖拽文件到此处', 'Drop a file here'],
   ['dropHint', '或点击选择 Word 文档', 'or click to choose a Word file'],
@@ -95,7 +93,6 @@ const entries = [
 
   ['reviewTitle', '校审中心', 'Review'],
   ['reviewEmpty', '请先在「文档处理」上传并检查，或从工作台打开最近文档。', 'Upload and check a document first, or open a recent file from the workspace.'],
-  ['reviewSummary', '共 {n} 个问题 · P0:{p0} P1:{p1} P2:{p2}', '{n} issues · P0:{p0} P1:{p1} P2:{p2}'],
   ['filterAll', '全部 ({n})', 'All ({n})'],
   ['filterP0', 'P0 严重 ({n})', 'P0 Critical ({n})'],
   ['filterP1', 'P1 瑕疵 ({n})', 'P1 Minor ({n})'],
@@ -104,6 +101,9 @@ const entries = [
   ['applySelected', '应用选中', 'Apply selected'],
   ['applySelectedCount', '应用选中 ({n})', 'Apply selected ({n})'],
   ['fixAll', '一键修复', 'Fix all'],
+  ['fixResult', '已消除 {cleared} 类，仍剩 {remaining} 个问题', 'Cleared {cleared} groups, {remaining} issues left'],
+  ['fixResultUnfixed', '已消除 {cleared} 类，仍剩 {remaining} 个问题；{unfixed} 类无法自动修复', 'Cleared {cleared} groups, {remaining} issues left; {unfixed} cannot be auto-fixed'],
+  ['hintOnly', '仅提示', 'Hint only'],
   ['downloadFixed', '下载优化文档', 'Download fixed file'],
   ['printPdf', '打印/导出 PDF', 'Print / PDF'],
   ['previewA4', 'A4 预览', 'A4 preview'],
@@ -133,10 +133,7 @@ const entries = [
   ['aiEffort_low', '低', 'Low'],
   ['aiEffort_medium', '中', 'Medium'],
   ['aiEffort_high', '高', 'High'],
-  ['aiAccount', '与主聊天 / Agent 共用模型目录与默认选择', 'Same catalog and default as main chat / Agent'],
-  ['aiAccountNamed', '太极账号 · {model}', 'Taichi account · {model}'],
   ['aiTitle', 'AI 智能分析', 'AI analysis'],
-  ['aiHint', '对文档正文做语义级深度分析，发现规则引擎无法识别的问题', 'Analyze the document body for issues the rule engine cannot see.'],
   ['startAnalyze', '开始分析', 'Analyze'],
   ['analyzing', '分析中…', 'Analyzing…'],
   ['analyzingHint', '正在通读正文，通常需要数十秒', 'Reading the document; this may take a while.'],
@@ -152,7 +149,6 @@ const entries = [
   ['aiRetry', '重新分析', 'Analyze again'],
 
   ['markdownTitle', 'Markdown 公文优化', 'Markdown drafting'],
-  ['markdownDesc', '编辑 Markdown，右侧 A4 预览自动同步。', 'Edit Markdown and sync the A4 preview live.'],
   ['zoomGroup', '预览缩放', 'Preview zoom'],
   ['zoomOut', '缩小', 'Zoom out'],
   ['zoomIn', '放大', 'Zoom in'],
@@ -181,7 +177,6 @@ const entries = [
   ['stampSlot', '印章位置', 'Seal position'],
 
   ['arrangeTitle', 'A4 编排精修', 'A4 layout'],
-  ['arrangeDesc', '调整版式与段落，右侧 A4 实时预览。', 'Adjust layout and paragraphs with a live A4 preview.'],
   ['arrangeEmpty', '暂无编排内容', 'Nothing to arrange yet'],
   ['arrangeEmptyHint', '请从模板中心点「实时排版」，或先在 Markdown 优化编辑预览后再进入。', 'Open Live layout from Templates, or edit a Markdown draft first.'],
   ['goTemplates', '去模板中心', 'Templates'],
@@ -271,8 +266,6 @@ const entries = [
   ['role_paragraph', '段落', 'Paragraph'],
 
   ['templatesTitle', '模板中心', 'Templates'],
-  ['templatesSummary', '共 {n} 种 · 政府机关 {gov} · 其他常用 {common}{custom}', '{n} templates · government {gov} · common {common}{custom}'],
-  ['templatesCustomPart', ' · 自定义 {n}', ' · custom {n}'],
   ['importTemplate', '导入模板', 'Import'],
   ['createTemplate', '新增模板', 'New template'],
   ['catLabel', '模板分类', 'Categories'],
@@ -332,7 +325,6 @@ const entries = [
   ['field_margin_right', '右边距', 'Right margin'],
 
   ['importTitle', '导入模板', 'Import template'],
-  ['importDesc', '从已排版 .docx 自动提取格式规则（不支持 .doc / .wps）', 'Extract format rules from a laid-out .docx (.doc / .wps are not supported).'],
   ['extractDrop', '点击或拖拽上传已排版文档', 'Click or drop a laid-out document'],
   ['extractDropHint', '仅支持 .docx', '.docx only'],
   ['extractAria', '提取格式的文档', 'Document to extract'],
@@ -349,7 +341,6 @@ const entries = [
   ['extractDesc', '从文档提取的{name}格式', 'Format extracted for {name}'],
 
   ['rulesEditTitle', '编辑规则：{name}', 'Edit rules: {name}'],
-  ['rulesEditDesc', '配置文档格式检查规则（YAML）', 'Format-check rules (YAML)'],
   ['back', '返回', 'Back'],
   ['save', '保存', 'Save'],
   ['noTemplate', '未选择模板', 'No template selected'],
@@ -360,7 +351,6 @@ const entries = [
   ['yamlAria', '规则 YAML', 'Rules YAML'],
 
   ['rulesTitle', '规则管理', 'Rules'],
-  ['rulesSummary', '当前共 {n} 个规则', '{n} rules'],
   ['importRules', '导入规则', 'Import rules'],
   ['sourceLabel', '规则来源', 'Source'],
   ['sourceAll', '全部', 'All'],

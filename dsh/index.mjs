@@ -259,7 +259,7 @@ function inferRole(text, align = "left", size = 0) {
 	if (/^(?:印发机关|印发日期|印发份数)[:：]/.test(value) || /^印发/.test(value)) return { role: "colophon" };
 	if (/(?:发|字|办|函|厅)[〔\[【]\d{4}[〕\]】]\d+号/.test(value)) return { role: "documentNumber" };
 	if (/^签发人[:：]/.test(value)) return { role: "issuer" };
-	if (/^(?:[\u4e00-\u9fff、]{1,12}[:：]|各有关单位[:：])$/.test(value) || /[:：]$/.test(value)) return { role: "recipient" };
+	if (/^(?:[\u4e00-\u9fff、]{1,12}[:：]|各有关单位[:：])$/.test(value)) return { role: "recipient" };
 	if (/\d{4}年\d{1,2}月\d{1,2}日$/.test(value)) return { role: "date" };
 	if (align === "right" && value.length <= 40) return { role: "signature" };
 	if (align == null && value.length <= 30 && !/[。！？]$/.test(value)) return { role: "signature" };
@@ -2161,12 +2161,13 @@ function checkModel(model, rules) {
 	const roles = new Set((model.paragraphs ?? []).map((item) => item.role));
 	for (const role of rules.structure ?? []) if (!roles.has(role)) issues.push(issue(`missing-${role}`, "P1", "结构", `structure.${role}`, `缺少${roleName(role)}`, `补充${roleName(role)}`, `文种应包含${roleName(role)}`, "7.3"));
 	issues.push(...checkSemantic(model));
+	markFixable(issues, rules);
 	return issues;
 }
 function checkRule(model, rule, issues) {
 	const field = String(rule.field || "");
 	if (field === "ending.check") {
-		const text = [...model.paragraphs ?? []].reverse().find((item) => item.role === "body" && item.text)?.text ?? "";
+		const text = endingParagraph(model.paragraphs)?.text ?? "";
 		const pattern = rule.pattern ? new RegExp(rule.pattern) : /特此通知|特此报告|请批复|此复|为荷|特此通报|特此通告|特此公告/;
 		if (text && !pattern.test(text)) issues.push(issue(rule.id, rule.severity || "P2", rule.name || rule.id, field, text.slice(0, 40), rule.expected || "补充规范结语", rule.message || "结语不规范", rule.standard_ref || ""));
 		return;
@@ -2213,7 +2214,7 @@ function checkRule(model, rule, issues) {
 		}
 		const actual = readProp(paragraph, prop);
 		if (actual == null || actual === "") return;
-		if (!sameValue(actual, rule.expected, prop)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, paragraph.text, `改为${rule.expected}`, rule.message || "", rule.standard_ref || "", paragraph, `paragraph:${index}`));
+		if (!sameValue(actual, rule.expected, prop)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, paragraph.text, `改为 ${describeExpected(prop, rule.expected)}`, rule.message || "", rule.standard_ref || "", paragraph, `paragraph:${index}`));
 	});
 }
 function readProp(paragraph, prop) {
@@ -2239,6 +2240,85 @@ function sameValue(actual, expected, prop) {
 function sameFont(actual, expected) {
 	const norm = (value) => String(value ?? "").replace(/_GB2312/g, "").replace(/\s/g, "").toLowerCase();
 	return norm(actual) === norm(expected);
+}
+const SIZE_NAMES = [
+	[42, "初号"],
+	[36, "小初"],
+	[26, "一号"],
+	[24, "小一"],
+	[22, "二号"],
+	[18, "小二"],
+	[16, "三号"],
+	[15, "小三"],
+	[14, "四号"],
+	[12, "小四"],
+	[10.5, "五号"],
+	[9, "小五"]
+];
+const ALIGN_NAMES = {
+	justify: "两端对齐",
+	both: "两端对齐",
+	left: "左对齐",
+	center: "居中",
+	right: "右对齐"
+};
+function describeExpected(prop, expected) {
+	if (prop === "align") return ALIGN_NAMES[String(expected)] || String(expected);
+	if (prop === "font") return String(expected);
+	if (prop === "indent") {
+		const text = formatMeasure(expected);
+		return text == null ? String(expected) : `${text} 字符`;
+	}
+	if (prop === "size") {
+		const n = measure(expected);
+		const text = formatMeasure(expected);
+		if (text == null) return String(expected);
+		const named = SIZE_NAMES.find(([size]) => Math.abs(size - n) <= .1);
+		return named ? `${text} 磅（${named[1]}）` : `${text} 磅`;
+	}
+	return String(expected);
+}
+function formatMeasure(value) {
+	const n = measure(value);
+	if (!Number.isFinite(n)) return null;
+	return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)));
+}
+function endingParagraph(paragraphs) {
+	return [...paragraphs ?? []].reverse().find((item) => {
+		if (item.role !== "body") return false;
+		const text = String(item.text || "").trim();
+		return text && !isTableCaption(text);
+	});
+}
+function isTableCaption(text) {
+	const value = String(text).trim().replace(/[。．.]$/, "");
+	return /统计表/.test(value) || /(?:表|名单)$/.test(value);
+}
+function markFixable(issues, rules) {
+	const cache = /* @__PURE__ */ new Map();
+	for (const item of issues) {
+		const id = item.rule_id || item.id;
+		if (!cache.has(id)) cache.set(id, ruleIsFixable(id, rules));
+		item.fixable = cache.get(id);
+	}
+}
+function ruleIsFixable(id, rules) {
+	if (!id) return false;
+	const allow = expandSelection([id]);
+	return (rules?.fix_rules ?? []).some((fix) => shouldApply(fix, allow));
+}
+function summarizeFix(beforeIssues, afterIssues, requestedIds) {
+	const before = new Set((beforeIssues ?? []).map(issueKey));
+	const after = new Set((afterIssues ?? []).map(issueKey));
+	const asked = requestedIds == null ? [...before] : [...new Set(requestedIds.map((id) => String(id ?? "")).filter(Boolean))];
+	return {
+		cleared: asked.filter((id) => before.has(id) && !after.has(id)),
+		unfixed: asked.filter((id) => after.has(id)),
+		remaining: (afterIssues ?? []).length
+	};
+}
+function issueKey(item) {
+	return String(item?.rule_id || item?.id || "");
 }
 function applyFixes(model, rules, selected = null) {
 	const allow = expandSelection(selected);
@@ -3800,17 +3880,24 @@ async function fix(root, body) {
 	const job = await loadJob(root, body?.id);
 	const source = await loadJobSource(root, job.id);
 	const rules = await loadRules(PACKAGE_ROOT, root, job.type);
-	const fixed = applyFixes(job.model, rules, Array.isArray(body?.issues) ? body.issues : null);
+	const requested = Array.isArray(body?.issues) ? body.issues : null;
+	const fixed = applyFixes(job.model, rules, requested);
+	const issues = checkModel(fixed, rules);
 	await saveJob(root, {
 		...job,
 		model: fixed,
-		issues: checkModel(fixed, rules)
+		issues
 	});
 	await updateHistoryStatus(root, job.id, "optimized");
 	return {
+		id: job.id,
+		type: job.type,
 		filename: String(job.filename || "公文.docx").replace(/\.docx$/i, "") + "-已修复.docx",
+		documentFilename: job.filename,
 		bytes: source ? await patchDocx(source, fixed) : await writeDocx(fixed),
-		model: previewDto(fixed)
+		model: previewDto(fixed),
+		issues,
+		report: summarizeFix(job.issues, issues, requested)
 	};
 }
 async function darkBid(root, body) {

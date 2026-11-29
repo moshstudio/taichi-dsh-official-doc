@@ -12,10 +12,19 @@ export const inject = ['slots', 'locale']
 
 /** 仅把带作业 id 的检查结果写回校审；AI 分析的 issues / 模型名不能覆盖当前文档。 */
 export function documentUpdateFrom(value) {
-  const job = value?.id && Array.isArray(value.issues) ? value : null
   const model = value?.model && typeof value.model === 'object' && Array.isArray(value.model.paragraphs)
     ? value.model
     : null
+  if (!(value?.id && Array.isArray(value.issues))) return { job: null, model }
+  const job = value.bytes
+    ? {
+      id: value.id,
+      type: value.type,
+      filename: value.documentFilename || value.filename,
+      issues: value.issues,
+      model
+    }
+    : value
   return { job, model }
 }
 

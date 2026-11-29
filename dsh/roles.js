@@ -19,7 +19,7 @@ export function inferRole(text, align = 'left', size = 0) {
   if (/^(?:印发机关|印发日期|印发份数)[:：]/.test(value) || /^印发/.test(value)) return { role: 'colophon' }
   if (/(?:发|字|办|函|厅)[〔\[【]\d{4}[〕\]】]\d+号/.test(value)) return { role: 'documentNumber' }
   if (/^签发人[:：]/.test(value)) return { role: 'issuer' }
-  if (/^(?:[\u4e00-\u9fff、]{1,12}[:：]|各有关单位[:：])$/.test(value) || /[:：]$/.test(value)) return { role: 'recipient' }
+  if (/^(?:[\u4e00-\u9fff、]{1,12}[:：]|各有关单位[:：])$/.test(value)) return { role: 'recipient' }
   if (/\d{4}年\d{1,2}月\d{1,2}日$/.test(value)) return { role: 'date' }
   if (align === 'right' && value.length <= 40) return { role: 'signature' }
   if (align == null && value.length <= 30 && !/[。！？]$/.test(value)) return { role: 'signature' }

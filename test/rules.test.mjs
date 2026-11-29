@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { applyFixes, applyFormalChrome, applyLayoutConfig, checkModel, detectType, mergeRules, modelToMarkdown, parseMarkdown, parseRules, sampleModel } from '../dsh/rules.js'
+import { applyFixes, applyFormalChrome, applyLayoutConfig, checkModel, detectType, mergeRules, modelToMarkdown, parseMarkdown, parseRules, sampleModel, summarizeFix } from '../dsh/rules.js'
+import { inferRole } from '../dsh/roles.js'
 import { readDocx, writeDocx } from '../dsh/docx.js'
 import { scanDarkBid, redactDarkBid } from '../dsh/dark-bid.js'
 import { extractFormat } from '../dsh/format-extract.js'
@@ -580,4 +581,46 @@ test('旧文种规则 ID 仍能勾选对应修复', () => {
   assert.equal(applyFixes(model, boldFix('CHK-RPT001'), ['CHK-R001']).paragraphs[0].bold, true)
   assert.equal(applyFixes(model, boldFix('CHK-RP002'), ['CHK-Y001']).paragraphs[0].bold, true)
   assert.equal(applyFixes(model, boldFix('CHK-L002'), ['CHK-L001']).paragraphs[0].bold, true)
+})
+
+test('冒号表单字段不是主送', () => {
+  assert.equal(inferRole('被告知人（名称或姓名）：').role, 'body')
+  assert.equal(inferRole('各有关单位：').role, 'recipient')
+  assert.equal(inferRole('市教育局：').role, 'recipient')
+})
+
+test('表题不作为通知结语，对齐缩进字号建议为中文', async () => {
+  const rules = await loadRules(root, root, 'notice')
+  const kept = checkModel({
+    paragraphs: [
+      { role: 'body', text: '特此通知。' },
+      { role: 'body', text: '校外教育培训机构“黑名单”统计表' }
+    ]
+  }, rules)
+  assert.equal(kept.some(item => item.id === 'CHK-N001'), false)
+
+  const issues = checkModel({
+    paragraphs: [
+      { role: 'body', text: '请各单位执行。', font: '宋体', size: 14, align: 'left', firstLineIndent: 0 },
+      { role: 'body', text: '附件名单' }
+    ]
+  }, rules)
+  const ending = issues.find(item => item.id === 'CHK-N001')
+  assert.match(ending.original, /请各单位执行/)
+  assert.equal(ending.fixable, false)
+  assert.equal(issues.find(item => item.id === 'CHK-C013').fix, '改为 两端对齐')
+  assert.equal(issues.find(item => item.id === 'CHK-C012').fix, '改为 2 字符')
+  assert.equal(issues.find(item => item.id === 'CHK-C005').fix, '改为 16 磅（三号）')
+  assert.equal(issues.find(item => item.id === 'CHK-C004').fix, '改为 仿宋_GB2312')
+  assert.equal(issues.find(item => item.id === 'CHK-C013').fixable, true)
+  assert.equal(issues.find(item => item.id === 'missing-date').fixable, false)
+})
+
+test('修复报告区分已消除和仍在的规则', () => {
+  const before = [{ id: 'CHK-C013' }, { id: 'missing-date' }, { id: 'CHK-C004' }]
+  const after = [{ id: 'missing-date' }]
+  const report = summarizeFix(before, after, ['CHK-C013', 'missing-date', 'CHK-C004'])
+  assert.deepEqual(report.cleared, ['CHK-C013', 'CHK-C004'])
+  assert.deepEqual(report.unfixed, ['missing-date'])
+  assert.equal(report.remaining, 1)
 })

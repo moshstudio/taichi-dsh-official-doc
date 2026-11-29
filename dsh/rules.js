@@ -191,13 +191,14 @@ export function checkModel(model, rules) {
   }
 
   issues.push(...checkSemantic(model))
+  markFixable(issues, rules)
   return issues
 }
 
 function checkRule(model, rule, issues) {
   const field = String(rule.field || '')
   if (field === 'ending.check') {
-    const lastBody = [...(model.paragraphs ?? [])].reverse().find(item => item.role === 'body' && item.text)
+    const lastBody = endingParagraph(model.paragraphs)
     const text = lastBody?.text ?? ''
     const pattern = rule.pattern
       ? new RegExp(rule.pattern)
@@ -272,7 +273,7 @@ function checkRule(model, rule, issues) {
     if (actual == null || actual === '') return
     if (!sameValue(actual, rule.expected, prop)) {
       issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
-        paragraph.text, `改为${rule.expected}`, rule.message || '', rule.standard_ref || '', paragraph, `paragraph:${index}`))
+        paragraph.text, `改为 ${describeExpected(prop, rule.expected)}`, rule.message || '', rule.standard_ref || '', paragraph, `paragraph:${index}`))
     }
   })
 }
@@ -307,6 +308,90 @@ function sameValue(actual, expected, prop) {
 function sameFont(actual, expected) {
   const norm = value => String(value ?? '').replace(/_GB2312/g, '').replace(/\s/g, '').toLowerCase()
   return norm(actual) === norm(expected)
+}
+
+const SIZE_NAMES = [
+  [42, '初号'],
+  [36, '小初'],
+  [26, '一号'],
+  [24, '小一'],
+  [22, '二号'],
+  [18, '小二'],
+  [16, '三号'],
+  [15, '小三'],
+  [14, '四号'],
+  [12, '小四'],
+  [10.5, '五号'],
+  [9, '小五']
+]
+const ALIGN_NAMES = { justify: '两端对齐', both: '两端对齐', left: '左对齐', center: '居中', right: '右对齐' }
+
+export function describeExpected(prop, expected) {
+  if (prop === 'align') return ALIGN_NAMES[String(expected)] || String(expected)
+  if (prop === 'font') return String(expected)
+  if (prop === 'indent') {
+    const text = formatMeasure(expected)
+    return text == null ? String(expected) : `${text} 字符`
+  }
+  if (prop === 'size') {
+    const n = measure(expected)
+    const text = formatMeasure(expected)
+    if (text == null) return String(expected)
+    const named = SIZE_NAMES.find(([size]) => Math.abs(size - n) <= 0.1)
+    return named ? `${text} 磅（${named[1]}）` : `${text} 磅`
+  }
+  return String(expected)
+}
+
+function formatMeasure(value) {
+  const n = measure(value)
+  if (!Number.isFinite(n)) return null
+  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2)))
+}
+
+function endingParagraph(paragraphs) {
+  return [...(paragraphs ?? [])].reverse().find(item => {
+    if (item.role !== 'body') return false
+    const text = String(item.text || '').trim()
+    return text && !isTableCaption(text)
+  })
+}
+
+function isTableCaption(text) {
+  const value = String(text).trim().replace(/[。．.]$/, '')
+  return /统计表/.test(value) || /(?:表|名单)$/.test(value)
+}
+
+function markFixable(issues, rules) {
+  const cache = new Map()
+  for (const item of issues) {
+    const id = item.rule_id || item.id
+    if (!cache.has(id)) cache.set(id, ruleIsFixable(id, rules))
+    item.fixable = cache.get(id)
+  }
+}
+
+function ruleIsFixable(id, rules) {
+  if (!id) return false
+  const allow = expandSelection([id])
+  return (rules?.fix_rules ?? []).some(fix => shouldApply(fix, allow))
+}
+
+export function summarizeFix(beforeIssues, afterIssues, requestedIds) {
+  const before = new Set((beforeIssues ?? []).map(issueKey))
+  const after = new Set((afterIssues ?? []).map(issueKey))
+  const asked = requestedIds == null
+    ? [...before]
+    : [...new Set(requestedIds.map(id => String(id ?? '')).filter(Boolean))]
+  return {
+    cleared: asked.filter(id => before.has(id) && !after.has(id)),
+    unfixed: asked.filter(id => after.has(id)),
+    remaining: (afterIssues ?? []).length
+  }
+}
+
+function issueKey(item) {
+  return String(item?.rule_id || item?.id || '')
 }
 
 export function applyFixes(model, rules, selected = null) {

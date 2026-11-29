@@ -421,8 +421,7 @@ export function ImportTemplate({ types, run, busy, notify, Button, controller, r
   }
 
   return React.createElement(PageShell, {
-    title: t('importTitle'),
-    description: t('importDesc')
+    title: t('importTitle')
   },
     React.createElement('div', { className: 'tod-card' },
       React.createElement('div', {
@@ -538,7 +537,6 @@ export function TemplateRulesEdit({ templateId, templates, run, busy, notify, Bu
   if (!templateId) {
     return React.createElement(PageShell, {
       title: t('templates-rules'),
-      description: t('noTemplate'),
       actions: React.createElement(Button, {
         type: 'button', variant: 'outline', onClick: () => controller.choose('templates')
       }, t('back'))
@@ -547,7 +545,6 @@ export function TemplateRulesEdit({ templateId, templates, run, busy, notify, Bu
 
   return React.createElement(PageShell, {
     title: fill(t('rulesEditTitle'), { name: meta?.name || templateId }),
-    description: t('rulesEditDesc'),
     actions: React.createElement(React.Fragment, null,
       React.createElement(Button, {
         type: 'button', variant: 'ghost',
@@ -624,7 +621,6 @@ export function RulesManage({ Button, run, busy, notify, refresh, t }) {
 
   return React.createElement(PageShell, {
     title: t('rulesTitle'),
-    description: fill(t('rulesSummary'), { n: rules.length }),
     actions: React.createElement(Button, {
       type: 'button', variant: 'outline', onClick: () => setImportOpen(true)
     }, t('importRules')),
@@ -739,10 +735,10 @@ export function Templates(props) {
 export function About({ meta, t }) {
   const React = require('react')
   return React.createElement(PageShell, {
-    title: t('aboutTitle'),
-    description: fill(t('aboutDesc'), { version: meta?.version || '' })
+    title: t('aboutTitle')
   },
     React.createElement('div', { className: 'tod-about' },
+      React.createElement('p', null, fill(t('aboutDesc'), { version: meta?.version || '' })),
       React.createElement('p', null, t('aboutBody1')),
       React.createElement('p', null, t('aboutBody2')),
       React.createElement('p', null, t('aboutBody3')),

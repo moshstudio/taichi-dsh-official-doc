@@ -23,7 +23,7 @@ export const CSS = `
 .tod-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px}
 .tod-icon-btn>button,.tod-icon-btn button{box-sizing:border-box;width:32px;height:32px;min-width:32px;min-height:32px;padding:0!important;justify-content:center}
 [data-taichi-official-doc] .tod-page-head h1,[data-taichi-official-doc] h1{margin:0;font-size:16px;line-height:24px;font-weight:500}
-[data-taichi-official-doc] .tod-page-desc,[data-taichi-official-doc] p{margin:0;color:var(--dsw-alias-label-secondary)}
+[data-taichi-official-doc] p{margin:0;color:var(--dsw-alias-label-secondary)}
 [data-taichi-official-doc] .tod-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--tod-action-gap);flex:none;padding:16px var(--tod-pad-x) 0}
 [data-taichi-official-doc] .tod-filters{display:flex;flex-wrap:wrap;align-items:center;gap:var(--tod-action-gap);min-width:0}
 [data-taichi-official-doc] .tod-page-body{display:flex;flex-direction:column;gap:var(--tod-section-gap);flex:1;min-height:0;overflow:auto;padding:16px var(--tod-pad-x) var(--tod-pad-bottom)}
@@ -192,6 +192,8 @@ export const CSS = `
 [data-taichi-official-doc] .tod-fix{margin:4px 0 0;color:var(--dsw-alias-state-success-primary)}
 [data-taichi-official-doc] .tod-reason,[data-taichi-official-doc] .tod-original{margin:4px 0 0;color:var(--dsw-alias-label-secondary);font-size:12px}
 [data-taichi-official-doc] .tod-review-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+[data-taichi-official-doc] .tod-ai-actions{display:flex;align-items:center;gap:8px;flex:none}
+[data-taichi-official-doc] .tod-issue-hint{opacity:.72}
 [data-taichi-official-doc] .tod-ai-item{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--dsw-alias-border-l2)}
 [data-taichi-official-doc] .tod-linkish{appearance:none;border:0;padding:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;line-height:22px;cursor:pointer}
 [data-taichi-official-doc] .tod-linkish:hover{text-decoration:underline}

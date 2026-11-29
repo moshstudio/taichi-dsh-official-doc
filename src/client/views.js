@@ -74,8 +74,7 @@ export function Workspace({ history, stats, controller, t, Button }) {
     ['review', false, 'actionReview', 'actionReviewHint']
   ]
   return React.createElement(PageShell, {
-    title: t('workspaceTitle'),
-    description: t('workspaceDesc')
+    title: t('workspaceTitle')
   },
     React.createElement('section', { className: 'tod-section' },
       React.createElement('h2', null, t('overview')),
@@ -353,8 +352,7 @@ export function ProcessView({ types = [], run, notify, setResult, setPreviewMode
   const checkLabel = phase === 'upload' ? t('uploading') : phase === 'check' ? t('checking') : t('startCheck')
 
   return React.createElement(PageShell, {
-    title: t('processTitle'),
-    description: t('processDesc')
+    title: t('processTitle')
   },
     React.createElement('section', { className: 'tod-section' },
       React.createElement('h2', null, t('uploadDoc')),
@@ -409,12 +407,21 @@ export function groupIssues(issues) {
         fix: issue.fix || issue.suggestion || '',
         reason: issue.reason || issue.message || '',
         standard_ref: issue.standard_ref || '',
+        fixable: issue.fixable !== false,
         items: []
       })
     }
     map.get(key).items.push(issue)
   }
   return [...map.values()]
+}
+
+export function applicableAiIndexes(issues) {
+  const indexes = []
+  ;(issues ?? []).forEach((item, index) => {
+    if (item?.original && item?.suggestion) indexes.push(index)
+  })
+  return indexes
 }
 
 export function applyAiSelection(result, payload, aiIssues, selected) {
@@ -479,8 +486,11 @@ export function Review({
   }
   const issues = all.filter(item => filter === 'all' || item.severity === filter)
   const groups = groupIssues(issues)
-  const visibleIds = groups.map(group => group.key)
-  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => selected.has(id))
+  const fixableIds = groups.filter(group => group.fixable !== false).map(group => group.key)
+  const fixableRuleIds = [...new Set(all.filter(item => item.fixable !== false).map(item => item.rule_id || item.id))]
+  const allVisibleSelected = fixableIds.length > 0 && fixableIds.every(id => selected.has(id))
+  const applicableAi = applicableAiIndexes(aiIssues)
+  const allAiSelected = applicableAi.length > 0 && applicableAi.every(index => aiSelected.has(index))
 
   const toggle = id => {
     setSelected(prev => {
@@ -496,8 +506,16 @@ export function Review({
   }).then(file => {
     setFixedFile(file)
     setPreviewModel(file.model)
+    setSelected(new Set())
+    const report = file.report || {}
+    const unfixed = report.unfixed?.length ?? 0
+    notify?.success?.(fill(t(unfixed ? 'fixResultUnfixed' : 'fixResult'), {
+      cleared: report.cleared?.length ?? 0,
+      remaining: report.remaining ?? file.issues?.length ?? 0,
+      unfixed
+    }))
     return file
-  }), { success: t('fixedOk') })
+  }))
 
   const filters = [
     { value: 'all', label: fill(t('filterAll'), { n: counts.all }) },
@@ -508,7 +526,6 @@ export function Review({
 
   return React.createElement(PageShell, {
     title: t('reviewTitle'),
-    description: fill(t('reviewSummary'), { n: counts.all, p0: counts.P0, p1: counts.P1, p2: counts.P2 }),
     fill: true,
     actions: React.createElement(React.Fragment, null,
       React.createElement(Button, {
@@ -516,8 +533,8 @@ export function Review({
         onClick: () => applyIds([...selected])
       }, busy ? t('processing') : selected.size ? fill(t('applySelectedCount'), { n: selected.size }) : t('applySelected')),
       React.createElement(Button, {
-        type: 'button', variant: 'outline', disabled: all.length === 0 || busy,
-        onClick: () => applyIds([...new Set(all.map(item => item.rule_id || item.id))])
+        type: 'button', variant: 'outline', disabled: fixableRuleIds.length === 0 || busy,
+        onClick: () => applyIds(fixableRuleIds)
       }, busy ? t('processing') : t('fixAll')),
       React.createElement(Button, {
         type: 'button', variant: 'outline', disabled: !fixedFile,
@@ -552,10 +569,11 @@ export function Review({
       }),
       React.createElement(Button, {
         type: 'button', variant: 'ghost', size: 'sm',
+        disabled: fixableIds.length === 0,
         onClick: () => setSelected(prev => {
           const next = new Set(prev)
-          if (allVisibleSelected) visibleIds.forEach(id => next.delete(id))
-          else visibleIds.forEach(id => next.add(id))
+          if (allVisibleSelected) fixableIds.forEach(id => next.delete(id))
+          else fixableIds.forEach(id => next.add(id))
           return next
         })
       }, allVisibleSelected ? t('clearSelection') : t('selectAll')))
@@ -578,18 +596,23 @@ export function Review({
         React.createElement('div', { className: 'tod-review-list' },
           groups.length === 0
             ? React.createElement(EmptyState, { title: t('noMatch') })
-            : groups.map(group => React.createElement('div', { key: group.key, className: 'tod-issue-group' },
+            : groups.map(group => React.createElement('div', {
+              key: group.key,
+              className: group.fixable === false ? 'tod-issue-group tod-issue-hint' : 'tod-issue-group'
+            },
               React.createElement('label', { className: 'tod-issue-main' },
                 React.createElement('input', {
                   type: 'checkbox',
-                  checked: selected.has(group.key),
-                  onChange: () => toggle(group.key)
+                  checked: group.fixable !== false && selected.has(group.key),
+                  disabled: group.fixable === false,
+                  onChange: () => { if (group.fixable !== false) toggle(group.key) }
                 }),
                 React.createElement('span', { className: `tod-sev tod-sev-${String(group.severity || 'P2').toLowerCase()}` }, group.severity || 'P2'),
                 React.createElement('strong', null, group.name || group.check_type),
                 group.items.length > 1 ? React.createElement('span', { className: 'tod-count' }, fill(t('places'), { n: group.items.length })) : null,
                 group.standard_ref ? React.createElement('span', { className: 'tod-ref' }, fill(t('clause'), { ref: group.standard_ref })) : null,
-                React.createElement('span', { className: 'tod-rule' }, group.rule_id || '')),
+                React.createElement('span', { className: 'tod-rule' }, group.rule_id || ''),
+                group.fixable === false ? React.createElement('span', { className: 'tod-ref' }, t('hintOnly')) : null),
               group.fix ? React.createElement('p', { className: 'tod-fix' }, `→ ${group.fix}`) : null,
               group.reason ? React.createElement('p', { className: 'tod-reason' }, group.reason) : null,
               group.items.length > 1 ? React.createElement('button', {
@@ -612,7 +635,6 @@ export function Review({
         React.createElement('div', { className: 'tod-review-ai' },
           React.createElement('div', { className: 'tod-card tod-ai-panel-card' },
             React.createElement('strong', null, t('aiTitle')),
-            React.createElement('p', null, t('aiHint')),
             React.createElement('div', { className: 'tod-ai-model-field' },
               React.createElement('span', null, t('aiModel')),
               React.createElement(AiModelSelect, {
@@ -648,8 +670,7 @@ export function Review({
                     }), { success: t('analyzedOk') })
                     .finally(() => setAiBusy(false))
                 }
-              }, aiBusy ? t('analyzing') : (aiIssues.length || aiSummary ? t('aiRetry') : t('startAnalyze')))),
-            React.createElement('p', null, t('aiAccount'))),
+              }, aiBusy ? t('analyzing') : (aiIssues.length || aiSummary ? t('aiRetry') : t('startAnalyze'))))),
           aiBusy ? React.createElement('div', { className: 'tod-card tod-ai-panel-card' },
             React.createElement('div', { className: 'tod-ai-loading' },
               React.createElement('strong', null, t('analyzing')),
@@ -663,6 +684,11 @@ export function Review({
           !aiBusy && aiIssues.length ? React.createElement('div', { className: 'tod-card tod-ai-panel-card' },
             React.createElement('div', { className: 'tod-review-row' },
               React.createElement('h2', null, fill(t('aiFound'), { n: aiIssues.length })),
+              React.createElement('div', { className: 'tod-ai-actions' },
+              React.createElement(Button, {
+                type: 'button', variant: 'ghost', size: 'sm', disabled: applicableAi.length === 0 || busy,
+                onClick: () => setAiSelected(allAiSelected ? new Set() : new Set(applicableAi))
+              }, allAiSelected ? t('clearSelection') : t('selectAll')),
               React.createElement(Button, {
                 type: 'button', variant: 'primary', size: 'sm', disabled: aiSelected.size === 0 || busy,
                 onClick: () => {
@@ -679,17 +705,23 @@ export function Review({
                     return payload
                   }), { success: t('fixedOk') })
                 }
-              }, aiSelected.size ? fill(t('applySelectedCount'), { n: aiSelected.size }) : t('applySelected'))),
-            aiIssues.map((item, index) => React.createElement('label', { key: index, className: 'tod-ai-item' },
+              }, aiSelected.size ? fill(t('applySelectedCount'), { n: aiSelected.size }) : t('applySelected')))),
+            aiIssues.map((item, index) => {
+              const applicable = Boolean(item.original && item.suggestion)
+              return React.createElement('label', { key: index, className: 'tod-ai-item' },
               React.createElement('input', {
                 type: 'checkbox',
-                checked: aiSelected.has(index),
-                onChange: () => setAiSelected(prev => {
-                  const next = new Set(prev)
-                  if (next.has(index)) next.delete(index)
-                  else next.add(index)
-                  return next
-                })
+                checked: applicable && aiSelected.has(index),
+                disabled: !applicable,
+                onChange: () => {
+                  if (!applicable) return
+                  setAiSelected(prev => {
+                    const next = new Set(prev)
+                    if (next.has(index)) next.delete(index)
+                    else next.add(index)
+                    return next
+                  })
+                }
               }),
               React.createElement('span', null,
                 React.createElement('strong', null, fill(t('aiItem'), {
@@ -700,7 +732,8 @@ export function Review({
                 item.location ? React.createElement('p', { className: 'tod-reason' }, item.location) : null,
                 item.original ? React.createElement('p', null, item.original) : null,
                 item.suggestion ? React.createElement('p', { className: 'tod-fix' }, `→ ${item.suggestion}`) : null,
-                item.reason ? React.createElement('p', { className: 'tod-reason' }, item.reason) : null)))) : null,
+                item.reason ? React.createElement('p', { className: 'tod-reason' }, item.reason) : null))
+            })) : null,
           !aiBusy && !aiError && (aiSummary || analysis) && !aiIssues.length
             ? React.createElement('div', { className: 'tod-card tod-ai-panel-card' },
               React.createElement('p', null, t('aiClean')))
@@ -954,7 +987,6 @@ export function MarkdownView({
 
   return React.createElement(PageShell, {
     title: t('markdownTitle'),
-    description: t('markdownDesc'),
     fill: true,
     actions: hasPreview ? React.createElement('div', { className: 'tod-page-actions' },
       React.createElement(ZoomToolbar, {
@@ -1433,7 +1465,6 @@ export function ArrangeView({
   if (!previewModel || (!hasContent && !canUndo)) {
     return React.createElement(PageShell, {
       title: t('arrangeTitle'),
-      description: t('arrangeDesc'),
       actions: React.createElement(React.Fragment, null,
         React.createElement(Button, {
           type: 'button', variant: 'outline', size: 'sm',
@@ -1460,7 +1491,6 @@ export function ArrangeView({
 
   return React.createElement(PageShell, {
     title: t('arrangeTitle'),
-    description: t('arrangeDesc'),
     fill: true,
     actions: React.createElement('div', { className: 'tod-page-actions' },
       React.createElement(ZoomToolbar, {

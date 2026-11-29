@@ -11,7 +11,8 @@ import {
   checkModel,
   detectType,
   parseMarkdown,
-  sampleModel
+  sampleModel,
+  summarizeFix
 } from './rules.js'
 import { scanDarkBid, redactDarkBid } from './dark-bid.js'
 import { extractFormat } from './format-extract.js'
@@ -243,13 +244,20 @@ async function fix(root, body) {
   const job = await loadJob(root, body?.id)
   const source = await loadJobSource(root, job.id)
   const rules = await loadRules(PACKAGE_ROOT, root, job.type)
-  const fixed = applyFixes(job.model, rules, Array.isArray(body?.issues) ? body.issues : null)
-  await saveJob(root, { ...job, model: fixed, issues: checkModel(fixed, rules) })
+  const requested = Array.isArray(body?.issues) ? body.issues : null
+  const fixed = applyFixes(job.model, rules, requested)
+  const issues = checkModel(fixed, rules)
+  await saveJob(root, { ...job, model: fixed, issues })
   await updateHistoryStatus(root, job.id, 'optimized')
   return {
+    id: job.id,
+    type: job.type,
     filename: String(job.filename || '公文.docx').replace(/\.docx$/i, '') + '-已修复.docx',
+    documentFilename: job.filename,
     bytes: source ? await patchDocx(source, fixed) : await writeDocx(fixed),
-    model: previewDto(fixed)
+    model: previewDto(fixed),
+    issues,
+    report: summarizeFix(job.issues, issues, requested)
   }
 }
 

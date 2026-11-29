@@ -4,7 +4,7 @@ import { copy } from '../src/client/copy.js'
 import { apply, documentUpdateFrom, HOST_SELECTOR, seatSidebarForTest } from '../src/client/plugin.js'
 import { resolveSelection, selectionKey } from '../src/client/ai-model.js'
 import { runAi } from '../src/client/session.js'
-import { applyAiSelection, groupIssues } from '../src/client/views.js'
+import { applicableAiIndexes, applyAiSelection, groupIssues } from '../src/client/views.js'
 
 test('runAi 调用页内 AI 接口并返回文本', async () => {
   const previous = globalThis.fetch
@@ -70,6 +70,21 @@ test('AI 分析结果不会覆盖校审作业', () => {
   const job = { id: 'job-1', issues: [{ id: 'CHK' }], model: { paragraphs: [{ text: '正文' }] } }
   assert.equal(documentUpdateFrom(job).job, job)
   assert.deepEqual(documentUpdateFrom(job).model.paragraphs[0].text, '正文')
+  const fixed = {
+    id: 'job-1',
+    type: 'notice',
+    filename: '公文-已修复.docx',
+    documentFilename: '公文.docx',
+    issues: [],
+    model: { paragraphs: [{ text: '正文' }] },
+    bytes: 'AAAA',
+    report: { cleared: ['CHK-C013'], unfixed: [], remaining: 0 }
+  }
+  const update = documentUpdateFrom(fixed)
+  assert.equal(update.job.filename, '公文.docx')
+  assert.equal(update.job.bytes, undefined)
+  assert.equal(update.job.issues, fixed.issues)
+  assert.equal(update.model, fixed.model)
 })
 
 test('Markdown 改写包含精简和公文化', () => {
@@ -116,6 +131,15 @@ test('校审问题按规则号分组', () => {
   assert.equal(groups.length, 2)
   assert.equal(groups[0].items.length, 2)
   assert.equal(groups[0].rule_id, 'CHK-C004')
+  assert.equal(groups[0].fixable, true)
+  const hinted = groupIssues([{ id: 'missing-date', rule_id: 'missing-date', fixable: false, name: '结构' }])
+  assert.equal(hinted[0].fixable, false)
+  assert.deepEqual(applicableAiIndexes([
+    { original: '甲', suggestion: '乙' },
+    { original: '丙' },
+    { suggestion: '丁' },
+    { original: '戊', suggestion: '己' }
+  ]), [0, 3])
 })
 
 test('runAi 在空结果时报错', async () => {
