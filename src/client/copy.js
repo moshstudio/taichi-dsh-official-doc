@@ -1,97 +1,401 @@
 export const NS = 'taichi-dsh-official-doc'
 export const STYLE_ID = 'taichi-dsh-official-doc'
-export const sections = ['workspace', 'process', 'markdown', 'review', 'templates', 'about']
-export const STATUS_LABEL = { uploaded: '已上传', checked: '已校审', optimized: '已优化', failed: '处理失败' }
+export const sections = [
+  'workspace', 'process', 'markdown', 'review',
+  'templates', 'templates-import', 'rules', 'templates-rules',
+  'arrange', 'about'
+]
+export const navGroups = [
+  { label: 'navCore', items: ['workspace', 'process', 'markdown'] },
+  { label: 'navAssist', items: ['review', { id: 'templates', children: ['templates', 'templates-import', 'rules'] }] },
+  { label: 'navSystem', items: ['about'] }
+]
+
+const entries = [
+  ['name', '公文', 'Official document'],
+  ['workspace', '工作台', 'Workspace'],
+  ['process', '文档处理', 'Documents'],
+  ['markdown', 'Markdown优化', 'Markdown'],
+  ['review', '校审中心', 'Review'],
+  ['templates', '模板中心', 'Templates'],
+  ['templatesBrowse', '查看所有模板', 'All templates'],
+  ['templates-import', '导入模板', 'Import template'],
+  ['rules', '规则管理', 'Rules'],
+  ['templates-rules', '编辑规则', 'Edit rules'],
+  ['arrange', 'A4编排精修', 'A4 layout'],
+  ['about', '关于', 'About'],
+  ['navCore', '核心', 'Core'],
+  ['navAssist', '辅助', 'Assist'],
+  ['navSystem', '系统', 'System'],
+  ['navCollapse', '折叠', 'Collapse'],
+  ['navExpand', '展开', 'Expand'],
+
+  ['statusUploaded', '已上传', 'Uploaded'],
+  ['statusChecked', '已校审', 'Checked'],
+  ['statusOptimized', '已优化', 'Optimized'],
+  ['statusFailed', '处理失败', 'Failed'],
+  ['loadingReview', '正在加载校审结果', 'Loading review'],
+  ['processing', '正在处理', 'Working'],
+  ['requestFailed', '请求失败', 'Request failed'],
+  ['savedOk', '已保存', 'Saved'],
+  ['downloadedOk', '已开始下载', 'Download started'],
+  ['createdOk', '模板已创建', 'Template created'],
+  ['deletedOk', '已删除', 'Deleted'],
+  ['importedOk', '规则已导入', 'Rules imported'],
+  ['extractedOk', '格式已提取', 'Format extracted'],
+  ['fixedOk', '已应用修复', 'Fixes applied'],
+  ['previewReady', '预览已生成', 'Preview ready'],
+  ['analyzedOk', '分析完成', 'Analysis complete'],
+  ['polishedOk', '文案已更新', 'Text updated'],
+  ['darkScanOk', '暗标扫描完成', 'Dark-bid scan complete'],
+  ['darkRedactOk', '已脱敏并开始下载', 'Redacted download started'],
+  ['unnamed', '未命名', 'Untitled'],
+  ['issueMeta', '{type} · {n} 个问题', '{type} · {n} issues'],
+  ['issueMetaBare', '{n} 个问题', '{n} issues'],
+
+  ['workspaceTitle', '公文智能校审工作台', 'Official document workspace'],
+  ['workspaceDesc', '上传、套用模板，并查看最近校审结果。', 'Upload, apply a template, and open recent reviews.'],
+  ['overview', '数据概览', 'Overview'],
+  ['statDocs', '文档总数', 'Documents'],
+  ['statChecks', '校审次数', 'Checks'],
+  ['statIssues', '发现问题', 'Issues found'],
+  ['statOptimized', '优化完成', 'Optimized'],
+  ['quickActions', '快速操作', 'Quick actions'],
+  ['actionUpload', '上传公文', 'Upload a document'],
+  ['actionUploadHint', '支持 .docx（.doc / .wps 请先另存）', 'DOCX only (.doc / .wps must be resaved)'],
+  ['actionTemplates', '选择模板', 'Choose a template'],
+  ['actionTemplatesHint', '浏览模板，一键套用版式', 'Browse templates and apply a layout'],
+  ['actionReview', '校审中心', 'Review center'],
+  ['actionReviewHint', '查看问题与修复结果', 'See issues and fixes'],
+  ['recentDocs', '最近文档', 'Recent documents'],
+  ['viewAll', '查看全部', 'View all'],
+  ['emptyDocs', '还没有处理过的文档', 'No documents yet'],
+  ['goUpload', '去上传', 'Upload'],
+
+  ['processTitle', '文档处理', 'Documents'],
+  ['processDesc', '上传 .docx，选择文种后开始格式检查。', 'Upload a .docx, pick a type, then run a format check.'],
+  ['uploadDoc', '上传文档', 'Upload'],
+  ['dropTitle', '拖拽文件到此处', 'Drop a file here'],
+  ['dropHint', '或点击选择 Word 文档', 'or click to choose a Word file'],
+  ['dropMeta', '支持 .docx（.doc / .wps 请先另存）；不超过 8 MiB', 'DOCX only (.doc / .wps must be resaved). Keep files under 8 MiB.'],
+  ['chooseFile', '选择文档', 'Choose a document'],
+  ['dropAria', '拖拽或选择 Word 文档', 'Drop or choose a Word document'],
+  ['reselect', '重新选择', 'Choose again'],
+  ['startCheck', '开始检查', 'Start check'],
+  ['uploading', '上传中…', 'Uploading…'],
+  ['checking', '检查中…', 'Checking…'],
+  ['checkDone', '格式检查完成', 'Format check complete'],
+  ['viewResult', '查看检查结果', 'View results'],
+  ['saveAsDocx', '请先另存为 .docx 后再上传', 'Save as .docx before uploading'],
+  ['checkFailed', '检查失败，请重试或更换文档。', 'Check failed. Retry or choose another file.'],
+  ['docType', '文档类型', 'Document type'],
+  ['typeSearch', '输入搜索或点击选择文档类型', 'Search or choose a document type'],
+  ['typeEmpty', '无匹配文档类型', 'No matching type'],
+  ['chooseType', '选择文种', 'Document type'],
+
+  ['reviewTitle', '校审中心', 'Review'],
+  ['reviewEmpty', '请先在「文档处理」上传并检查，或从工作台打开最近文档。', 'Upload and check a document first, or open a recent file from the workspace.'],
+  ['reviewSummary', '共 {n} 个问题 · P0:{p0} P1:{p1} P2:{p2}', '{n} issues · P0:{p0} P1:{p1} P2:{p2}'],
+  ['filterAll', '全部 ({n})', 'All ({n})'],
+  ['filterP0', 'P0 严重 ({n})', 'P0 Critical ({n})'],
+  ['filterP1', 'P1 瑕疵 ({n})', 'P1 Minor ({n})'],
+  ['filterP2', 'P2 建议 ({n})', 'P2 Suggestion ({n})'],
+  ['filterLabel', '问题筛选', 'Filter issues'],
+  ['applySelected', '应用选中', 'Apply selected'],
+  ['applySelectedCount', '应用选中 ({n})', 'Apply selected ({n})'],
+  ['fixAll', '一键修复', 'Fix all'],
+  ['downloadFixed', '下载优化文档', 'Download fixed file'],
+  ['printPdf', '打印/导出 PDF', 'Print / PDF'],
+  ['previewA4', 'A4 预览', 'A4 preview'],
+  ['liveLayout', '实时排版', 'Live layout'],
+  ['darkScan', '暗标扫描', 'Dark-bid scan'],
+  ['more', '更多', 'More'],
+  ['selectAll', '全选', 'Select all'],
+  ['clearSelection', '取消全选', 'Clear selection'],
+  ['darkTitle', '暗标合规扫描：{n} 项', 'Dark-bid scan: {n}'],
+  ['darkClose', '关闭', 'Close'],
+  ['darkClean', '未发现身份信息泄露', 'No identity leaks found'],
+  ['darkHit', '{type}：{excerpt} → {mask}', '{type}: {excerpt} → {mask}'],
+  ['darkRedact', '脱敏并下载', 'Redact and download'],
+  ['noMatch', '无匹配问题', 'No matching issues'],
+  ['clause', '条款 {ref}', 'Clause {ref}'],
+  ['places', '{n} 处', '{n} places'],
+  ['expandDetails', '展开 {n} 处详情', 'Show {n} details'],
+  ['collapseDetails', '收起详情', 'Hide details'],
+  ['originalQuote', '“{text}”', '“{text}”'],
+  ['aiStatus', 'AI 配置状态', 'AI status'],
+  ['aiModel', '对话模型', 'Chat model'],
+  ['aiSelectModel', '请选择模型', 'Select a model'],
+  ['aiModelsLoading', '加载模型…', 'Loading models…'],
+  ['aiModelsUnavailable', '暂无可用模型', 'No models available'],
+  ['aiEffortDefault', '默认推理强度', 'Default effort'],
+  ['aiEffort_off', '关闭', 'Off'],
+  ['aiEffort_low', '低', 'Low'],
+  ['aiEffort_medium', '中', 'Medium'],
+  ['aiEffort_high', '高', 'High'],
+  ['aiAccount', '与主聊天 / Agent 共用模型目录与默认选择', 'Same catalog and default as main chat / Agent'],
+  ['aiAccountNamed', '太极账号 · {model}', 'Taichi account · {model}'],
+  ['aiTitle', 'AI 智能分析', 'AI analysis'],
+  ['aiHint', '对文档正文做语义级深度分析，发现规则引擎无法识别的问题', 'Analyze the document body for issues the rule engine cannot see.'],
+  ['startAnalyze', '开始分析', 'Analyze'],
+  ['analyzing', '分析中…', 'Analyzing…'],
+  ['analyzingHint', '正在通读正文，通常需要数十秒', 'Reading the document; this may take a while.'],
+  ['aiFailedTitle', '分析失败', 'Analysis failed'],
+  ['aiFailed', '分析失败', 'Analysis failed'],
+  ['aiEmptyResult', '模型没有返回可用内容', 'The model returned nothing usable'],
+  ['aiFound', 'AI 发现 {n} 个问题', 'AI found {n} issues'],
+  ['aiClean', '未发现可应用的语义问题', 'No actionable semantic issues'],
+  ['aiSummary', '总体评价', 'Summary'],
+  ['aiReport', 'AI 分析报告', 'AI report'],
+  ['aiEmpty', '点击「开始分析」通读正文，发现规则引擎无法识别的问题', 'Run analysis to read the body and find issues the rules miss.'],
+  ['aiItem', '#{n} {type} {severity}', '#{n} {type} {severity}'],
+  ['aiRetry', '重新分析', 'Analyze again'],
+
+  ['markdownTitle', 'Markdown 公文优化', 'Markdown drafting'],
+  ['markdownDesc', '编辑 Markdown，右侧 A4 预览自动同步。', 'Edit Markdown and sync the A4 preview live.'],
+  ['zoomGroup', '预览缩放', 'Preview zoom'],
+  ['zoomOut', '缩小', 'Zoom out'],
+  ['zoomIn', '放大', 'Zoom in'],
+  ['fitWidth', '适应宽度', 'Fit width'],
+  ['fit', '适应', 'Fit'],
+  ['downloadDocx', '下载.docx', 'Download .docx'],
+  ['sendArrange', '发送到A4编排精修', 'Send to A4 layout'],
+  ['pasteMarkdown', '粘贴 Markdown 内容', 'Markdown'],
+  ['markdownPlaceholder', '在此粘贴或编写 Markdown 公文…', 'Paste or write Markdown here…'],
+  ['polish', 'AI 润色', 'Polish'],
+  ['deai', '去 AI 味', 'De-AI'],
+  ['concise', '精简', 'Concise'],
+  ['formal', '公文化', 'Formal'],
+  ['previewing', '预览中…', 'Previewing…'],
+  ['generatePreview', '生成预览', 'Generate preview'],
+  ['syntaxTitle', '语法说明', 'Syntax'],
+  ['syntaxHelp', '支持 # 标题、## 层次、**加粗**、列表、- 项、以及 | 表格 |。', 'Supports # headings, ## levels, **bold**, lists, and | tables |.'],
+  ['previewGenerating', '正在生成预览…', 'Generating preview…'],
+  ['previewEmpty', '尚未生成预览', 'No preview yet'],
+  ['previewEmptyHint', '输入 Markdown 后将自动同步 A4 预览', 'A4 preview updates as you type.'],
+  ['previewBlank', '暂无预览，请先生成或检查文档。', 'Nothing to preview yet.'],
+  ['previewTitle', 'A4 预览', 'A4 preview'],
+  ['close', '关闭', 'Close'],
+  ['signerLabel', '签发人', 'Signer'],
+  ['stampAlt', '印章', 'Seal'],
+  ['stampSlot', '印章位置', 'Seal position'],
+
+  ['arrangeTitle', 'A4 编排精修', 'A4 layout'],
+  ['arrangeDesc', '调整版式与段落，右侧 A4 实时预览。', 'Adjust layout and paragraphs with a live A4 preview.'],
+  ['arrangeEmpty', '暂无编排内容', 'Nothing to arrange yet'],
+  ['arrangeEmptyHint', '请从模板中心点「实时排版」，或先在 Markdown 优化编辑预览后再进入。', 'Open Live layout from Templates, or edit a Markdown draft first.'],
+  ['goTemplates', '去模板中心', 'Templates'],
+  ['backMarkdown', '返回 Markdown', 'Back to Markdown'],
+  ['formatTab', '格式设置', 'Format'],
+  ['contentTab', '内容段落', 'Paragraphs'],
+  ['paneTabs', '编排面板', 'Layout panels'],
+  ['addBody', '添加正文', 'Add body'],
+  ['addHeading', '添加一级标题', 'Add heading'],
+  ['undo', '撤销', 'Undo'],
+  ['redo', '重做', 'Redo'],
+  ['bold', '加粗', 'Bold'],
+  ['unbold', '取消加粗', 'Remove bold'],
+  ['delete', '删除', 'Delete'],
+  ['tableLabel', '表格 {n}', 'Table {n}'],
+  ['roleAria', '{label}角色', '{label} role'],
+  ['redLineHint', '红色反线（版头分隔）', 'Red rule (header divider)'],
+  ['footerLineHint', '版记分隔线', 'Footer rule'],
+  ['tableHint', '（表格）', '(Table)'],
+  ['newParagraph', '新建段落。', 'New paragraph.'],
+  ['paraIndex', '#{n}', '#{n}'],
+  ['dragReorder', '拖动调整顺序', 'Drag to reorder'],
+
+  ['formatTitle', '格式设置', 'Format'],
+  ['margins', '页边距 (cm)', 'Margins (cm)'],
+  ['marginTop', '上', 'Top'],
+  ['marginBottom', '下', 'Bottom'],
+  ['marginLeft', '左', 'Left'],
+  ['marginRight', '右', 'Right'],
+  ['docTitle', '公文标题', 'Title'],
+  ['font', '字体', 'Font'],
+  ['fontSize', '字号', 'Size'],
+  ['body', '正文', 'Body'],
+  ['lineSpacing', '行距', 'Leading'],
+  ['indent', '缩进', 'Indent'],
+  ['pageNumber', '页码', 'Page numbers'],
+  ['showPageNumber', '显示页码', 'Show page numbers'],
+  ['style', '样式', 'Style'],
+  ['pageCenter', '居中（单面）', 'Centered (single side)'],
+  ['pageGb', '单右双左（国标）', 'Right/left (GB)'],
+  ['advancedHide', '收起高级设置', 'Hide advanced'],
+  ['advancedShow', '展开高级设置', 'Show advanced'],
+  ['headerBlock', '版头', 'Header'],
+  ['headerOn', '启用版头', 'Enable header'],
+  ['orgName', '发文机关', 'Issuing office'],
+  ['orgPh', '××××××文件', 'Document of …'],
+  ['docNumber', '发文字号', 'Document number'],
+  ['numberPh', '×××发〔2026〕×号', 'No. …'],
+  ['signer', '签发人', 'Signer'],
+  ['signerPh', '仅上行文', 'Upward documents only'],
+  ['footerBlock', '版记', 'Footer'],
+  ['footerOn', '启用版记', 'Enable footer'],
+  ['cc', '抄送', 'Copy to'],
+  ['ccPh', 'XX局，XX办', 'Offices'],
+  ['printer', '印发机关', 'Printing office'],
+  ['printDate', '印发日期', 'Print date'],
+  ['printDatePh', '2026年1月1日', '1 Jan 2026'],
+  ['special', '特殊选项', 'Special'],
+  ['firstBold', '正文首句加粗', 'Bold first sentence'],
+  ['h3Bold', '三级标题加粗', 'Bold level-3 headings'],
+  ['stamp', '加盖印章', 'Apply seal'],
+  ['stampPng', '印章 PNG', 'Seal PNG'],
+  ['remove', '移除', 'Remove'],
+  ['stampPage', '盖章页', 'Seal page'],
+  ['stampPageSuffix', '0=末页', '0 = last'],
+  ['resetDefault', '恢复默认（GB/T 9704）', 'Reset (GB/T 9704)'],
+
+  ['role_title', '标题', 'Title'],
+  ['role_recipient', '主送', 'Recipient'],
+  ['role_body', '正文', 'Body'],
+  ['role_heading1', '一级标题', 'Heading 1'],
+  ['role_heading2', '二级标题', 'Heading 2'],
+  ['role_heading3', '三级标题', 'Heading 3'],
+  ['role_heading4', '四级标题', 'Heading 4'],
+  ['role_signature', '署名', 'Signature'],
+  ['role_date', '成文日期', 'Date'],
+  ['role_header_org', '发文机关', 'Issuing office'],
+  ['role_header_number', '发文字号', 'Document number'],
+  ['role_red_line', '红色分隔线', 'Red rule'],
+  ['role_footer_line', '版记线', 'Footer rule'],
+  ['role_footer_info', '印发信息', 'Print info'],
+  ['role_cc', '抄送', 'Copy to'],
+  ['role_attachment', '附件', 'Attachment'],
+  ['role_documentNumber', '发文字号', 'Document number'],
+  ['role_issuer', '签发人', 'Signer'],
+  ['role_colophon', '版记', 'Colophon'],
+  ['role_paragraph', '段落', 'Paragraph'],
+
+  ['templatesTitle', '模板中心', 'Templates'],
+  ['templatesSummary', '共 {n} 种 · 政府机关 {gov} · 其他常用 {common}{custom}', '{n} templates · government {gov} · common {common}{custom}'],
+  ['templatesCustomPart', ' · 自定义 {n}', ' · custom {n}'],
+  ['importTemplate', '导入模板', 'Import'],
+  ['createTemplate', '新增模板', 'New template'],
+  ['catLabel', '模板分类', 'Categories'],
+  ['catAll', '全部', 'All'],
+  ['catGov', '政府机关', 'Government'],
+  ['catCommon', '其他常用', 'Common'],
+  ['catCustom', '自定义', 'Custom'],
+  ['catCount', '{label} ({n})', '{label} ({n})'],
+  ['configured', '已配置', 'Ready'],
+  ['incomplete', '待完善', 'Incomplete'],
+  ['viewDetail', '查看详情', 'Details'],
+  ['downloadTemplate', '下载模板', 'Download'],
+  ['editRules', '编辑规则', 'Edit rules'],
+  ['aiDraft', 'AI 起草', 'AI draft'],
+  ['delete', '删除', 'Delete'],
+  ['emptyCategory', '暂无该分类的模板', 'No templates in this category'],
+  ['createStep1', '新增模板', 'New template'],
+  ['createStep1Hint', '填写模板基本信息', 'Basic information'],
+  ['createStep2', '配置检查规则', 'Check rules'],
+  ['createStep2Hint', '为模板「{name}」添加检查规则', 'Rules for “{name}”'],
+  ['fieldName', '模板名称', 'Template name'],
+  ['fieldNamePh', '例如：工作方案', 'e.g. Work plan'],
+  ['fieldTypeId', '文档类型（英文标识）', 'Type id'],
+  ['fieldTypePh', '例如：work_plan', 'e.g. work_plan'],
+  ['fieldDesc', '描述', 'Description'],
+  ['fieldDescPh', '简要描述模板用途', 'What this template is for'],
+  ['fieldIcon', '图标', 'Icon'],
+  ['customRules', '自定义检查规则（推荐）', 'Custom check rules (recommended)'],
+  ['cancel', '取消', 'Cancel'],
+  ['nextRules', '下一步：配置规则', 'Next: rules'],
+  ['creating', '创建中...', 'Creating...'],
+  ['createDone', '完成创建', 'Create'],
+  ['required', '必填', 'Required'],
+  ['ruleN', '规则 {n}', 'Rule {n}'],
+  ['ruleName', '规则名称', 'Rule name'],
+  ['severity', '严重程度', 'Severity'],
+  ['field', '检查字段', 'Field'],
+  ['expected', '期望值', 'Expected'],
+  ['message', '提示信息', 'Message'],
+  ['sevP0', 'P0 - 必须修复', 'P0 — must fix'],
+  ['sevP1', 'P1 - 建议修复', 'P1 — should fix'],
+  ['sevP2', 'P2 - 可选修复', 'P2 — optional'],
+  ['newRule', '新规则', 'New rule'],
+  ['addRule', '添加规则', 'Add rule'],
+  ['prevStep', '上一步', 'Back'],
+  ['field_title_font', '标题字体', 'Title font'],
+  ['field_title_size', '标题字号', 'Title size'],
+  ['field_title_align', '标题对齐', 'Title alignment'],
+  ['field_body_font', '正文字体', 'Body font'],
+  ['field_body_size', '正文字号', 'Body size'],
+  ['field_body_indent', '正文首行缩进', 'First-line indent'],
+  ['field_body_line', '正文行距', 'Body leading'],
+  ['field_signature_font', '落款字体', 'Signature font'],
+  ['field_margin_top', '上边距', 'Top margin'],
+  ['field_margin_bottom', '下边距', 'Bottom margin'],
+  ['field_margin_left', '左边距', 'Left margin'],
+  ['field_margin_right', '右边距', 'Right margin'],
+
+  ['importTitle', '导入模板', 'Import template'],
+  ['importDesc', '从已排版 .docx 自动提取格式规则（不支持 .doc / .wps）', 'Extract format rules from a laid-out .docx (.doc / .wps are not supported).'],
+  ['extractDrop', '点击或拖拽上传已排版文档', 'Click or drop a laid-out document'],
+  ['extractDropHint', '仅支持 .docx', '.docx only'],
+  ['extractAria', '提取格式的文档', 'Document to extract'],
+  ['extractAction', '提取格式信息', 'Extract format'],
+  ['extracted', '提取到的格式信息', 'Extracted format'],
+  ['rulesCount', '{check} 条检查 / {fix} 条修复', '{check} checks / {fix} fixes'],
+  ['segmentCount', '{n} 段', '{n} paragraphs'],
+  ['yamlDetails', '查看生成的 YAML 规则', 'Generated YAML'],
+  ['saveCustom', '保存为自定义规则', 'Save as a custom rule'],
+  ['saveRules', '保存规则', 'Save rules'],
+  ['templateName', '模板名称', 'Template name'],
+  ['typeId', '文档类型标识', 'Type id'],
+  ['typePlaceholder', '如 notice', 'e.g. notice'],
+  ['extractDesc', '从文档提取的{name}格式', 'Format extracted for {name}'],
+
+  ['rulesEditTitle', '编辑规则：{name}', 'Edit rules: {name}'],
+  ['rulesEditDesc', '配置文档格式检查规则（YAML）', 'Format-check rules (YAML)'],
+  ['back', '返回', 'Back'],
+  ['save', '保存', 'Save'],
+  ['noTemplate', '未选择模板', 'No template selected'],
+  ['loadingRules', '加载规则中…', 'Loading rules…'],
+  ['loadFailed', '加载失败', 'Could not load'],
+  ['templateNameLabel', '模板名称', 'Template name'],
+  ['docTypeLabel', '文档类型', 'Document type'],
+  ['yamlAria', '规则 YAML', 'Rules YAML'],
+
+  ['rulesTitle', '规则管理', 'Rules'],
+  ['rulesSummary', '当前共 {n} 个规则', '{n} rules'],
+  ['importRules', '导入规则', 'Import rules'],
+  ['sourceLabel', '规则来源', 'Source'],
+  ['sourceAll', '全部', 'All'],
+  ['sourceOfficial', '官方', 'Official'],
+  ['sourceUser', '用户', 'User'],
+  ['loading', '加载中…', 'Loading…'],
+  ['emptyRules', '暂无规则文件', 'No rule files'],
+  ['emptyRulesHint', '点击「导入规则」添加 YAML 规则', 'Import a YAML rule to add one.'],
+  ['enabled', '启用', 'Enabled'],
+  ['disabled', '禁用', 'Disabled'],
+  ['keyLabel', 'KEY: {key}', 'KEY: {key}'],
+  ['sizeLabel', '大小: {size} KB', 'Size: {size} KB'],
+  ['view', '查看', 'View'],
+  ['export', '导出', 'Export'],
+  ['ruleDetail', '规则详情', 'Rule details'],
+  ['ruleType', '类型: {type}', 'Type: {type}'],
+  ['ruleNameLine', '名称: {name}', 'Name: {name}'],
+  ['checkRules', '检查规则 ({n})', 'Check rules ({n})'],
+  ['fixRules', '修复规则 {n} 条', '{n} fix rules'],
+  ['importKey', '规则 KEY', 'Rule key'],
+  ['importKeyPh', 'my_custom_rule', 'my_custom_rule'],
+  ['yamlContent', 'YAML 内容', 'YAML'],
+  ['yamlPlaceholder', 'name: 自定义\ncheck_rules: []', 'name: custom\ncheck_rules: []'],
+  ['importAction', '导入', 'Import'],
+
+  ['aboutTitle', '关于', 'About'],
+  ['aboutDesc', 'taichi-dsh-official-doc {version}', 'taichi-dsh-official-doc {version}'],
+  ['aboutBody1', '格式检查、修复、暗标、Markdown 与模板在插件内完成。', 'Format checks, fixes, dark-bid scans, Markdown, and templates stay in this plugin.'],
+  ['aboutBody2', '文字润色、去 AI 味、深度分析与模板起草使用与主聊天 / Agent 相同的模型目录与默认选择，经宿主对话路由计费；可在校审或 Markdown 页切换模型。积分与余额请在太极账号面板查看。结果直接回填页面，不依赖会话草稿。', 'Polish, de-AI, analysis, and drafting use the same model catalog and default as main chat / Agent, routed through the host. Switch models on Review or Markdown. Credits live in the Taichi account panel. Results fill this page directly.'],
+  ['aboutBody3', 'PDF 通过浏览器打印另存；不支持 Office 插件桥与 .doc / .wps 内嵌转换（请先另存为 .docx）。', 'Save PDF via the browser print dialog. Office bridges and .doc / .wps conversion are not supported — resave as .docx.'],
+  ['aboutRules', '内置规则文种 {n} 个。', '{n} built-in rule types.'],
+  ['aboutTemplates', '模板中心含查看所有模板、导入模板与规则管理；模板下载为示例 .docx，不打包 .dotx。', 'Templates include browsing, import, and rules. Downloads are sample .docx files, not .dotx.']
+]
 
 export const copy = {
-  zh: {
-    name: '公文',
-    workspace: '工作台',
-    process: '文档处理',
-    markdown: 'Markdown优化',
-    review: '校审中心',
-    templates: '模板中心',
-    about: '关于'
-  },
-  en: {
-    name: 'Official document',
-    workspace: 'Workspace',
-    process: 'Documents',
-    markdown: 'Markdown',
-    review: 'Review',
-    templates: 'Templates',
-    about: 'About'
-  }
+  zh: Object.fromEntries(entries.map(([key, zh]) => [key, zh])),
+  en: Object.fromEntries(entries.map(([key, , en]) => [key, en]))
 }
-
-export const CSS = `
-[data-taichi-official-doc]{box-sizing:border-box;display:flex;flex-direction:column;gap:16px;width:100%;height:100%;min-height:0;padding:20px 24px;overflow:auto;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:13px;line-height:20px}
-[data-taichi-official-doc] *,[data-taichi-official-doc] *::before,[data-taichi-official-doc] *::after{box-sizing:border-box}
-[data-tod-sidebar-host]{display:none;box-sizing:border-box;width:100%;min-width:0;min-height:0;padding:6px 4px;overflow:hidden;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base))}
-[data-tod-nav]{display:flex;flex-direction:column;gap:2px;box-sizing:border-box;width:100%;min-width:0;height:100%;padding:6px 0;overflow:auto;color:var(--dsw-alias-label-primary);font-size:14px;line-height:22px}
-html[data-tod-active] [data-slot="sidebar.quickSwitcher"],
-html[data-tod-active] [data-slot="sidebar.primaryNavigation"],
-html[data-tod-active] [data-dsh-sidebar-new-session],
-html[data-tod-active] [data-tod-sidebar-hide]{display:none!important}
-html[data-tod-active] [data-tod-sidebar-root] [data-sidebar-scrollport]{grid-template-rows:8px max-content 2px minmax(0,1fr)}
-[data-tod-sidebar-region]{position:relative;min-width:0;min-height:0}
-[data-tod-sidebar-host]{position:absolute;z-index:20;inset:0;display:none;min-width:0;min-height:0;padding:6px 4px;overflow:hidden;background:var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base))}
-html[data-tod-active] [data-tod-sidebar-host]{display:flex}
-[data-sidebar-collapsed] [data-tod-sidebar-host]{display:none!important}
-[data-tod-nav] button{appearance:none;box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;min-height:36px;padding:7px 8px;border:0;border-radius:var(--dsw-radius-md,10px);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;line-height:22px;text-align:start;white-space:nowrap;cursor:pointer;user-select:none}
-[data-tod-nav] button:hover,[data-tod-nav] button[aria-current=page]{background:var(--dsw-alias-interactive-bg-hover)}
-[data-tod-nav] button:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
-[data-tod-nav] svg{flex:none;width:16px;height:16px}
-[data-tod-nav] span{min-width:0;overflow:hidden;text-overflow:ellipsis}
-[data-tod-nav][data-wide=false] button{justify-content:center;width:36px;padding:7px 0}
-[data-tod-nav][data-wide=false] span{display:none}
-[data-taichi-official-doc] [data-status]{min-height:20px;color:var(--dsw-alias-label-secondary)}
-[data-taichi-official-doc] [data-status=error]{color:var(--dsw-alias-state-error-primary)}
-[data-taichi-official-doc] [data-status=loading]{color:var(--dsw-alias-label-tertiary)}
-[data-taichi-official-doc] article{display:flex;flex-direction:column;gap:12px;min-width:0;flex:1}
-[data-taichi-official-doc] h1{margin:0;font-size:18px;line-height:26px;font-weight:600}
-[data-taichi-official-doc] h2{margin:0;font-size:14px;line-height:22px;font-weight:600}
-[data-taichi-official-doc] p{margin:0;color:var(--dsw-alias-label-secondary)}
-[data-taichi-official-doc] label{display:flex;align-items:flex-start;gap:8px;color:var(--dsw-alias-label-primary)}
-[data-taichi-official-doc] form{display:flex;flex-direction:column;gap:10px;max-width:560px}
-[data-taichi-official-doc] .tod-actions{display:flex;flex-wrap:wrap;gap:8px}
-[data-taichi-official-doc] .tod-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
-[data-taichi-official-doc] .tod-card{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:12px;background:var(--dsw-alias-bg-layer-1)}
-[data-taichi-official-doc] .tod-card strong{display:block;font-size:20px;line-height:28px;color:var(--dsw-alias-label-primary)}
-[data-taichi-official-doc] .tod-split{display:grid;grid-template-columns:minmax(280px,1fr) minmax(280px,1fr);gap:16px;min-height:0}
-@media (max-width:960px){[data-taichi-official-doc] .tod-split{grid-template-columns:1fr}}
-[data-taichi-official-doc] .tod-issue{display:flex;flex-direction:column;gap:4px;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}
-[data-taichi-official-doc] .tod-badge{display:inline-block;padding:2px 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);font-size:12px}
-[data-taichi-official-doc] .tod-drop{border:1px dashed var(--dsw-alias-border-l2);border-radius:8px;padding:20px;text-align:center;background:var(--dsw-alias-bg-layer-1)}
-[data-taichi-official-doc] .tod-drop[data-active=true]{border-color:var(--dsw-alias-brand-primary)}
-[data-taichi-official-doc] .tod-modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:24px;z-index:80}
-[data-taichi-official-doc] .tod-modal-panel{width:min(920px,100%);max-height:90vh;overflow:auto;background:var(--dsw-alias-bg-base);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:12px}
-[data-taichi-official-doc] input[type=text],
-[data-taichi-official-doc] input:not([type]),
-[data-taichi-official-doc] input[type=file],
-[data-taichi-official-doc] select,
-[data-taichi-official-doc] textarea{width:100%;max-width:560px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:8px 10px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit}
-[data-taichi-official-doc] textarea{min-height:160px;resize:vertical}
-[data-taichi-official-doc] input:focus-visible,
-[data-taichi-official-doc] select:focus-visible,
-[data-taichi-official-doc] textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
-[data-tod-a4-wrap]{display:flex;flex-direction:column;gap:8px;min-width:0}
-[data-tod-a4-toolbar]{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-[data-tod-a4-stage]{overflow:auto;padding:12px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;max-height:70vh}
-[data-tod-a4-page]{width:210mm;min-height:297mm;margin:0 auto;background:#fff;color:#111;box-shadow:0 1px 4px rgba(0,0,0,.12);padding:37mm 26mm 35mm 28mm;transform-origin:top center;font-family:仿宋,FangSong,STFangsong,serif;font-size:16pt;line-height:28pt}
-[data-tod-a4-page] .tod-title{font-family:方正小标宋简体,宋体,SimSun,serif;font-size:22pt;text-align:center;line-height:33pt;margin:0 0 18pt}
-[data-tod-a4-page] .tod-recipient{text-align:left;margin:0 0 12pt}
-[data-tod-a4-page] .tod-body{text-align:justify;text-indent:2em;margin:0}
-[data-tod-a4-page] .tod-heading{font-family:黑体,SimHei,sans-serif;text-indent:2em;margin:12pt 0 0}
-[data-tod-a4-page] .tod-heading-2{font-family:楷体,KaiTi,STKaiti,serif;text-indent:2em;margin:12pt 0 0}
-[data-tod-a4-page] .tod-signature,[data-tod-a4-page] .tod-date{text-align:right;margin:18pt 4em 0 0}
-[data-tod-a4-page] table{width:100%;border-collapse:collapse;margin:12pt 0;font-size:14pt}
-[data-tod-a4-page] td,[data-tod-a4-page] th{border:1px solid #333;padding:4pt 6pt;text-align:left}
-@media print{
-  body *{visibility:hidden!important}
-  [data-tod-a4-print],[data-tod-a4-print] *{visibility:visible!important}
-  [data-tod-a4-print]{position:absolute;left:0;top:0;width:100%}
-  [data-tod-a4-page]{box-shadow:none;margin:0}
-}
-@media (prefers-reduced-motion:reduce){[data-taichi-official-doc] *{transition:none!important}}
-`

@@ -2,9 +2,12 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { readDocx, writeDocx, patchDocx } from './docx.js'
-import { chargeAccount, loadAccount, refundAccount } from './account.js'
+import { listAiCatalog, runAiAction, selectAiModel } from './ai.js'
+import { tryGetService } from './host-llm.js'
 import {
   applyFixes,
+  applyFormalChrome,
+  applyLayoutConfig,
   checkModel,
   detectType,
   parseMarkdown,
@@ -14,14 +17,21 @@ import { scanDarkBid, redactDarkBid } from './dark-bid.js'
 import { extractFormat } from './format-extract.js'
 import {
   availableRuleCount,
+  deleteUserRule,
   deleteUserTemplate,
   documentTypeList,
+  exportRule,
+  getRuleContent,
   getStats,
+  getTemplateRulesText,
+  importRule,
   listHistory,
+  listRuleFiles,
   listTemplates,
   loadJob,
   loadJobSource,
   loadRules,
+  loadStyleTemplate,
   rememberDocument,
   saveJob,
   saveJobBundle,
@@ -42,27 +52,65 @@ export function apply(ctx, config) {
     ['POST', '/api/plugin/taichi_official_doc/fix', (body) => fix(root, body)],
     ['POST', '/api/plugin/taichi_official_doc/dark-bid', (body) => darkBid(root, body)],
     ['POST', '/api/plugin/taichi_official_doc/dark-bid/redact', (body) => darkBidRedact(root, body)],
-    ['POST', '/api/plugin/taichi_official_doc/markdown', (body) => markdownDownload(body)],
-    ['POST', '/api/plugin/taichi_official_doc/markdown/preview', (body) => markdownPreview(body)],
-    ['POST', '/api/plugin/taichi_official_doc/markdown/download', (body) => markdownDownload(body)],
+    ['POST', '/api/plugin/taichi_official_doc/markdown', (body) => markdownDownload(root, body)],
+    ['POST', '/api/plugin/taichi_official_doc/markdown/preview', (body) => markdownPreview(root, body)],
+    ['POST', '/api/plugin/taichi_official_doc/markdown/download', (body) => markdownDownload(root, body)],
     ['GET', '/api/plugin/taichi_official_doc/templates', () => listTemplates(PACKAGE_ROOT, root)],
     ['POST', '/api/plugin/taichi_official_doc/templates/save', (body) => saveTemplate(root, body)],
     ['POST', '/api/plugin/taichi_official_doc/templates/create', (body) => saveTemplate(root, body)],
     ['POST', '/api/plugin/taichi_official_doc/templates/extract', (body) => extractTemplate(body)],
     ['POST', '/api/plugin/taichi_official_doc/templates/apply', (body) => applyTemplate(PACKAGE_ROOT, root, body)],
+    ['GET', '/api/plugin/taichi_official_doc/templates/rule', (_body, request) => getTemplateRules(PACKAGE_ROOT, root, request)],
     ['POST', '/api/plugin/taichi_official_doc/templates/rules', (body) => updateTemplateRules(PACKAGE_ROOT, root, body?.id, body?.rules)],
     ['POST', '/api/plugin/taichi_official_doc/templates/delete', (body) => deleteUserTemplate(root, body?.id)],
+    ['GET', '/api/plugin/taichi_official_doc/rules', (_body, request) => listRules(PACKAGE_ROOT, root, request)],
+    ['GET', '/api/plugin/taichi_official_doc/rules/item', (_body, request) => ruleItem(PACKAGE_ROOT, root, request)],
+    ['POST', '/api/plugin/taichi_official_doc/rules/import', (body) => importRule(root, body?.key, body?.yaml_text)],
+    ['POST', '/api/plugin/taichi_official_doc/rules/export', (body) => exportRule(PACKAGE_ROOT, root, body?.key, body?.source_type || 'all')],
+    ['POST', '/api/plugin/taichi_official_doc/rules/delete', (body) => deleteUserRule(root, body?.key)],
     ['GET', '/api/plugin/taichi_official_doc/history', () => listHistory(root)],
     ['GET', '/api/plugin/taichi_official_doc/stats', () => getStats(root)],
     ['GET', '/api/plugin/taichi_official_doc/types', () => documentTypeList()],
     ['GET', '/api/plugin/taichi_official_doc/meta', async () => ({
       version: JSON.parse(await readFile(join(PACKAGE_ROOT, 'package.json'), 'utf8')).version,
-      rules: await availableRuleCount(PACKAGE_ROOT),
-      account: await loadAccount(root)
+      rules: await availableRuleCount(PACKAGE_ROOT)
     })],
-    ['GET', '/api/plugin/taichi_official_doc/account', () => loadAccount(root)],
-    ['POST', '/api/plugin/taichi_official_doc/account/charge', (body) => chargeAccount(root, body?.action)],
-    ['POST', '/api/plugin/taichi_official_doc/account/refund', (body) => refundAccount(root, body?.action)],
+    ['POST', '/api/plugin/taichi_official_doc/ai', (body) => {
+      if (body?.action === 'apply') return applyAiSuggestions(root, body)
+      const llm = tryGetService(ctx, 'llm')
+      const agentDefaultModel = tryGetService(ctx, 'agentDefaultModel')
+      return runAiAction(root, {
+        action: body?.action,
+        prompt: body?.prompt,
+        provider: body?.provider,
+        model: body?.model,
+        reasoningEffort: body?.reasoningEffort,
+        selection: body?.selection,
+        llm,
+        agentDefaultModel
+      })
+    }],
+    ['GET', '/api/plugin/taichi_official_doc/ai/models', async () => listAiCatalog({
+      llm: tryGetService(ctx, 'llm'),
+      agentDefaultModel: tryGetService(ctx, 'agentDefaultModel')
+    })],
+    ['POST', '/api/plugin/taichi_official_doc/ai/models/select', async (body) => {
+      const agentDefaultModel = tryGetService(ctx, 'agentDefaultModel')
+      const catalog = await listAiCatalog({
+        llm: tryGetService(ctx, 'llm'),
+        agentDefaultModel
+      })
+      const selection = await selectAiModel({
+        agentDefaultModel,
+        selection: body?.selection ?? body,
+        catalog
+      })
+      return {
+        selection,
+        synced: Boolean(agentDefaultModel?.saveSelection),
+        catalog: { ...catalog, selection, default: selection }
+      }
+    }],
     ['GET', '/api/plugin/taichi_official_doc/preview', (_body, request) => previewJob(root, request)]
   ]
   for (const [method, path, handle] of routes) {
@@ -90,16 +138,78 @@ async function readBody(request) {
 }
 
 function queryId(request) {
+  return queryParam(request, 'id')
+}
+
+function queryParam(request, name) {
   try {
-    return new URL(request.url, 'http://local').searchParams.get('id')
+    return new URL(request.url, 'http://local').searchParams.get(name)
   } catch {
     return null
   }
 }
 
+async function getTemplateRules(packageRoot, dataRoot, request) {
+  const id = queryParam(request, 'id')
+  if (!id) throw new Error('缺少模板 id')
+  return getTemplateRulesText(packageRoot, dataRoot, id)
+}
+
+async function listRules(packageRoot, dataRoot, request) {
+  const source = queryParam(request, 'source') || 'all'
+  if (!['all', 'official', 'user'].includes(source)) throw new Error('source 无效')
+  const rules = await listRuleFiles(packageRoot, dataRoot, source)
+  return { rules, total: rules.length }
+}
+
+async function ruleItem(packageRoot, dataRoot, request) {
+  const key = queryParam(request, 'key')
+  const sourceType = queryParam(request, 'source_type') || 'all'
+  if (!key) throw new Error('缺少规则 key')
+  const rule = await getRuleContent(packageRoot, dataRoot, key, sourceType)
+  if (!rule) throw new Error('规则不存在')
+  return rule
+}
+
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
 export { MAX_UPLOAD_BYTES }
+
+async function applyAiSuggestions(root, body) {
+  const job = await loadJob(root, body?.id)
+  const suggestions = Array.isArray(body?.suggestions) ? body.suggestions : []
+  const model = structuredClone(job.model)
+  let applied = 0
+  let skipped = 0
+  for (const item of suggestions) {
+    const original = String(item?.original ?? '').trim()
+    const suggestion = String(item?.suggestion ?? '')
+    if (!original || suggestion === '') {
+      skipped += 1
+      continue
+    }
+    const paragraph = (model.paragraphs ?? []).find(entry => String(entry.text ?? '').includes(original))
+    if (!paragraph) {
+      skipped += 1
+      continue
+    }
+    paragraph.text = String(paragraph.text).replace(original, suggestion)
+    applied += 1
+  }
+  const rules = await loadRules(PACKAGE_ROOT, root, job.type)
+  const issues = checkModel(model, rules)
+  await saveJob(root, { ...job, model, issues })
+  await updateHistoryStatus(root, job.id, 'optimized')
+  return {
+    id: job.id,
+    type: job.type,
+    text: `已应用 ${applied} 项建议`,
+    applied,
+    skipped,
+    issues,
+    model: previewDto(model)
+  }
+}
 
 async function check(root, body) {
   const type = body?.type || detectType(body?.filename)
@@ -162,20 +272,30 @@ async function darkBidRedact(root, body) {
   }
 }
 
-function markdownPreview(body) {
+async function markdownPreview(root, body) {
   const text = String(body?.markdown ?? '')
   if (!text.trim()) throw new Error('Markdown 不能为空')
-  const model = parseMarkdown(text, body?.type || 'notice')
+  const type = body?.type || 'notice'
+  const rules = await loadRules(PACKAGE_ROOT, root, type)
+  const model = applyFormalChrome(parseMarkdown(text, type), rules)
   return { model: previewDto(model) }
 }
 
-async function markdownDownload(body) {
+async function markdownDownload(root, body) {
   const text = String(body?.markdown ?? '')
   if (!text.trim() && !body?.model) throw new Error('Markdown 不能为空')
-  const model = body?.model ? hydrateModel(body.model) : parseMarkdown(text, body?.type || 'notice')
+  const type = body?.type || body?.model?.type || 'notice'
+  let model = body?.model ? hydrateModel(body.model) : parseMarkdown(text, type)
+  if (body?.layout) {
+    model = applyLayoutConfig(model, body.layout)
+  } else if (!model.meta?.chrome) {
+    const rules = await loadRules(PACKAGE_ROOT, root, type)
+    model = applyFormalChrome(model, rules)
+  }
+  const arranged = !!body?.layout
   return {
     model: previewDto(model),
-    filename: `${typeLabel(body?.type || model.type)}-草稿.docx`,
+    filename: `${typeLabel(type || model.type)}${arranged ? '（编排）' : '-草稿'}.docx`,
     bytes: await writeDocx(model)
   }
 }
@@ -189,13 +309,14 @@ async function applyTemplate(packageRoot, dataRoot, body) {
   const id = body?.id || 'notice'
   const templates = await listTemplates(packageRoot, dataRoot)
   const meta = templates.find(item => item.id === id) || { id, name: id }
+  const style = await loadStyleTemplate(packageRoot, dataRoot, id)
   let model
   try {
     const rules = await loadRules(packageRoot, dataRoot, id)
-    model = sampleModel(id, `${meta.name}（示例）`)
+    model = sampleModel(id, `${meta.name}（示例）`, style)
     model = applyFixes(model, rules)
   } catch {
-    model = sampleModel(id, `${meta.name}（示例）`)
+    model = sampleModel(id, `${meta.name}（示例）`, style)
   }
   return {
     filename: `${meta.name || id}-模板.docx`,

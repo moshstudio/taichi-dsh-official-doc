@@ -5,3 +5,17 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-NP001
+    name: 标题加粗检查
+    severity: P1
+    field: title.bold
+    expected: true
+    message: 公告标题应加粗
+    standard_ref: "7.3.2"
+fix_rules:
+  - id: FIX-NP001
+    ref_check: CHK-NP001
+    action: set_bold
+    target: title
+    value: true

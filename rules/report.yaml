@@ -6,3 +6,12 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-RPT001
+    name: 报告结语检查
+    severity: P2
+    field: ending.check
+    pattern: 特此报告
+    expected: 包含规范结语
+    message: 报告应以特此报告等规范结语结尾
+    standard_ref: "7.3.3"

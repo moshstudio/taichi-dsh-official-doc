@@ -116,8 +116,45 @@ export function replaceZipEntries(bytes, replacements) {
     centralHeader.writeUInt32LE(localOffsetOut, 42)
     centrals.push(centralHeader, name, centralExtra, comment)
   }
+  let added = 0
+  for (const [name, content] of replacements) {
+    if (archive.entries.has(name)) continue
+    outputOffset = appendZipEntry(name, content, locals, centrals, outputOffset)
+    added += 1
+  }
   const centralSize = centrals.reduce((sum, chunk) => sum + chunk.length, 0)
-  return finishZip(locals, centrals, outputOffset, archive.entries.size, centralSize)
+  return finishZip(locals, centrals, outputOffset, archive.entries.size + added, centralSize)
+}
+
+function appendZipEntry(name, content, locals, centrals, outputOffset) {
+  const nameBytes = Buffer.from(name)
+  const data = Buffer.from(content)
+  const packed = deflateRawSync(data)
+  const crc = crc32(data)
+  const flags = 0x0800
+  const local = Buffer.alloc(30)
+  local.writeUInt32LE(LOCAL, 0)
+  local.writeUInt16LE(20, 4)
+  local.writeUInt16LE(flags, 6)
+  local.writeUInt16LE(8, 8)
+  local.writeUInt32LE(crc, 14)
+  local.writeUInt32LE(packed.length, 18)
+  local.writeUInt32LE(data.length, 22)
+  local.writeUInt16LE(nameBytes.length, 26)
+  const central = Buffer.alloc(46)
+  central.writeUInt32LE(CENTRAL, 0)
+  central.writeUInt16LE(20, 4)
+  central.writeUInt16LE(20, 6)
+  central.writeUInt16LE(flags, 8)
+  central.writeUInt16LE(8, 10)
+  central.writeUInt32LE(crc, 16)
+  central.writeUInt32LE(packed.length, 20)
+  central.writeUInt32LE(data.length, 24)
+  central.writeUInt16LE(nameBytes.length, 28)
+  central.writeUInt32LE(outputOffset, 42)
+  locals.push(local, nameBytes, packed)
+  centrals.push(central, nameBytes)
+  return outputOffset + local.length + nameBytes.length + packed.length
 }
 
 function finishZip(locals, centrals, offset, entryCount, knownCentralSize) {

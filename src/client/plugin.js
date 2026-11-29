@@ -1,10 +1,23 @@
-import { CSS, NS, STYLE_ID, copy, sections } from './copy.js'
+import { NS, STYLE_ID, copy, navGroups } from './copy.js'
+import { CSS } from './styles.js'
 import { failed, request } from './api.js'
+import { fetchAiCatalog, normalizeSelection, resolveSelection, selectAiCatalogModel } from './ai-model.js'
 import { PreviewModal } from './preview.js'
-import { About, Templates } from './pages.js'
-import { MarkdownView, ProcessView, Review, Workspace } from './views.js'
+import {
+  About, ImportTemplate, RulesManage, TemplateRulesEdit, TemplatesBrowse
+} from './pages.js'
+import { ArrangeView, MarkdownView, ProcessView, Review, Workspace } from './views.js'
 
-export const inject = ['slots', 'locale', 'connection']
+export const inject = ['slots', 'locale']
+
+/** 仅把带作业 id 的检查结果写回校审；AI 分析的 issues / 模型名不能覆盖当前文档。 */
+export function documentUpdateFrom(value) {
+  const job = value?.id && Array.isArray(value.issues) ? value : null
+  const model = value?.model && typeof value.model === 'object' && Array.isArray(value.model.paragraphs)
+    ? value.model
+    : null
+  return { job, model }
+}
 
 export function apply(ctx) {
   const state = { open: false, section: 'workspace', docId: null, listeners: new Set() }
@@ -51,7 +64,7 @@ export function apply(ctx) {
     name: 'main',
     key: 'taichi-official-doc',
     locale: NS,
-    inject: () => ({ controller, t, connection: ctx })
+    inject: () => ({ controller, t })
   }, Page))
 }
 
@@ -96,16 +109,18 @@ function ActivityButton({ controller, t, bindTip }) {
       activityGlyph(React, selected)))
 }
 
-function Page({ controller, t, connection }) {
+function Page({ controller, t }) {
   const React = require('react')
   const { createPortal } = require('react-dom')
-  const { Button } = require('@deepseek-ai/dsh-client-ui-primitives')
+  const { Button, Toast } = require('@deepseek-ai/dsh-client-ui-primitives')
   const openLocal = React.useSyncExternalStore(controller.subscribe, () => controller.getSnapshot().open)
   const section = React.useSyncExternalStore(controller.subscribe, () => controller.getSnapshot().section)
   const docId = React.useSyncExternalStore(controller.subscribe, () => controller.getSnapshot().docId)
   const panel = React.useSyncExternalStore(subscribePanel(controller), panelSnapshot(controller))
   const open = openLocal || panel === 'taichi-official-doc'
-  const [status, setStatus] = React.useState({ kind: 'ready', text: '' })
+  const [toast, setToast] = React.useState(null)
+  const [pending, setPending] = React.useState(0)
+  const [loadingDoc, setLoadingDoc] = React.useState(false)
   const [result, setResult] = React.useState(null)
   const [previewModel, setPreviewModel] = React.useState(null)
   const [history, setHistory] = React.useState([])
@@ -117,6 +132,38 @@ function Page({ controller, t, connection }) {
   const [markdownType, setMarkdownType] = React.useState('notice')
   const [showPreview, setShowPreview] = React.useState(false)
   const [sidebarHost, setSidebarHost] = React.useState(null)
+  const [aiGroups, setAiGroups] = React.useState([])
+  const [aiSelection, setAiSelectionState] = React.useState(null)
+  const [aiModelsLoading, setAiModelsLoading] = React.useState(false)
+  const toastSeq = React.useRef(0)
+
+  const notify = React.useMemo(() => {
+    const show = (text, tone) => {
+      if (!text) return
+      toastSeq.current += 1
+      setToast({ key: toastSeq.current, text: String(text), tone })
+    }
+    return {
+      info: text => show(text),
+      error: text => show(text),
+      success: text => show(text, 'success')
+    }
+  }, [])
+
+  const setAiSelection = React.useCallback(next => {
+    const selection = normalizeSelection(next)
+    // 先落本地，保证分析/润色立刻可用；再尽力同步宿主默认模型。
+    setAiSelectionState(selection)
+    if (!selection) return Promise.resolve(selection)
+    return selectAiCatalogModel(selection)
+      .then(payload => {
+        const saved = normalizeSelection(payload?.selection) ?? selection
+        setAiSelectionState(saved)
+        if (payload?.catalog?.groups) setAiGroups(payload.catalog.groups)
+        return saved
+      })
+      .catch(() => selection)
+  }, [])
 
   React.useLayoutEffect(ensureStyles, [])
   React.useEffect(() => {
@@ -128,56 +175,103 @@ function Page({ controller, t, connection }) {
   }, [])
   React.useEffect(() => {
     if (!open) return
-    refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, setStatus)
+    refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, notify, t)
+  }, [open, t, notify])
+
+  React.useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    setAiModelsLoading(true)
+    fetchAiCatalog()
+      .then(catalog => {
+        if (cancelled) return
+        setAiGroups(catalog.groups)
+        setAiSelectionState(resolveSelection(catalog.selection, catalog))
+      })
+      .catch(() => {
+        if (cancelled) return
+        setAiGroups([])
+        setAiSelectionState(null)
+      })
+      .finally(() => {
+        if (!cancelled) setAiModelsLoading(false)
+      })
+    return () => { cancelled = true }
   }, [open])
 
   React.useEffect(() => {
     if (!open || !docId) return
-    setStatus({ kind: 'loading', text: '加载校审结果' })
+    if (section === 'templates-rules' || section === 'templates' || section === 'templates-import' || section === 'rules') return
+    let cancelled = false
+    setLoadingDoc(true)
     request('GET', `/api/plugin/taichi_official_doc/job?id=${encodeURIComponent(docId)}`)
       .then(payload => {
+        if (cancelled) return
         setResult(payload)
         setPreviewModel(payload.model)
-        setStatus({ kind: 'ready', text: '' })
       })
-      .catch(error => setStatus(failed(error)))
-  }, [open, docId])
+      .catch(error => {
+        if (cancelled) return
+        notify.error(failed(error, t('requestFailed')).text)
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDoc(false)
+      })
+    return () => { cancelled = true }
+  }, [open, docId, section, t, notify])
 
   if (!open) return null
 
-  const run = action => {
-    setStatus({ kind: 'loading', text: '正在处理' })
-    return action().then(value => {
-      if (value?.issues) setResult(value)
-      if (value?.model) setPreviewModel(value.model)
-      setStatus({ kind: 'ready', text: '' })
-      refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, setStatus)
-      return value
-    }).catch(error => {
-      setStatus(failed(error))
-      throw error
-    })
+  const busy = pending > 0 || loadingDoc
+  const run = (action, options = {}) => {
+    setPending(count => count + 1)
+    return Promise.resolve()
+      .then(() => action())
+      .then(value => {
+        const update = documentUpdateFrom(value)
+        if (update.job) setResult(update.job)
+        if (update.model) setPreviewModel(update.model)
+        refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, notify, t)
+        if (options.success) notify.success(options.success)
+        else if (options.info) notify.info(options.info)
+        return value
+      })
+      .catch(error => {
+        notify.error(failed(error, t('requestFailed')).text)
+        throw error
+      })
+      .finally(() => setPending(count => Math.max(0, count - 1)))
   }
 
   const props = {
     result, setResult, previewModel, setPreviewModel, history, templates, types, stats, meta,
     markdown, setMarkdown, markdownType, setMarkdownType, showPreview, setShowPreview,
-    run, connection, Button, controller
+    aiGroups, aiSelection, setAiSelection, aiModelsLoading,
+    run, busy, loadingDoc, notify, Button, controller, t,
+    templateId: section === 'templates-rules' ? docId : null,
+    refresh: () => refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, notify, t)
   }
 
   return React.createElement(React.Fragment, null,
     sidebarHost ? createPortal(React.createElement(SectionNav, { section, t, controller, wide: true }), sidebarHost) : null,
     React.createElement('section', { 'data-taichi-official-doc': '', role: 'region', 'aria-label': t('name') },
-    React.createElement('div', { 'data-status': status.kind, role: 'status', 'aria-live': 'polite' }, status.text),
-    view(section, props),
+      view(section, props),
       showPreview ? React.createElement(PreviewModal, {
         model: previewModel,
         onClose: () => setShowPreview(false),
-        Button
-      }) : null))
+        Button,
+        t
+      }) : null),
+    toast ? React.createElement(Toast, {
+      key: toast.key,
+      text: toast.text,
+      tone: toast.tone,
+      holdMs: toast.tone === 'success' ? 2400 : 4200,
+      onDone: () => setToast(current => (current?.key === toast.key ? null : current))
+    }) : null)
 }
 
-function refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, setStatus) {
+function refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, notify, t) {
   Promise.all([
     request('GET', '/api/plugin/taichi_official_doc/history'),
     request('GET', '/api/plugin/taichi_official_doc/templates'),
@@ -190,7 +284,7 @@ function refreshLists(setHistory, setTemplates, setTypes, setStats, setMeta, set
     setTypes(types)
     setStats(stats)
     setMeta(meta)
-  }).catch(error => setStatus(failed(error)))
+  }).catch(error => notify?.error?.(failed(error, t?.('requestFailed')).text))
 }
 
 function subscribePanel(controller) {
@@ -203,12 +297,21 @@ function panelSnapshot(controller) {
 
 function view(section, props) {
   const React = require('react')
+  const { LoadingState } = require('./ui.js')
+  if (props.loadingDoc && (section === 'review' || section === 'process')) {
+    return React.createElement(LoadingState, { text: props.t('loadingReview') })
+  }
   if (section === 'workspace') return React.createElement(Workspace, props)
   if (section === 'process') return React.createElement(ProcessView, props)
   if (section === 'review') return React.createElement(Review, props)
   if (section === 'markdown') return React.createElement(MarkdownView, props)
-  if (section === 'templates') return React.createElement(Templates, props)
-  return React.createElement(About, props)
+  if (section === 'arrange') return React.createElement(ArrangeView, props)
+  if (section === 'templates') return React.createElement(TemplatesBrowse, props)
+  if (section === 'templates-import') return React.createElement(ImportTemplate, props)
+  if (section === 'rules') return React.createElement(RulesManage, props)
+  if (section === 'templates-rules') return React.createElement(TemplateRulesEdit, props)
+  if (section === 'about') return React.createElement(About, props)
+  return React.createElement(Workspace, props)
 }
 
 const WORKSPACES_ANCHOR = '[data-slot="sidebar.workspaces"]'
@@ -374,18 +477,71 @@ function blockHolding(root, node) {
 
 function SectionNav({ section, t, controller, wide }) {
   const React = require('react')
+  const [templatesOpen, setTemplatesOpen] = React.useState(true)
+  const templateActive = ['templates', 'templates-import', 'rules', 'templates-rules'].includes(section)
+  React.useEffect(() => {
+    if (templateActive) setTemplatesOpen(true)
+  }, [templateActive])
+
+  const renderSimple = id => React.createElement('button', {
+    key: id,
+    type: 'button',
+    'aria-current': section === id || (section === 'arrange' && id === 'markdown') ? 'page' : undefined,
+    onClick: () => controller.choose(id)
+  },
+    navIcon(React, id),
+    React.createElement('span', { hidden: wide === false }, t(id)))
+
+  const childLabel = id => (id === 'templates' ? t('templatesBrowse') : t(id))
+
   return React.createElement('nav', { 'data-tod-nav': '', 'data-wide': wide === false ? 'false' : 'true', 'aria-label': t('name') },
-    sections.map(id => React.createElement('button', {
-      key: id,
-      type: 'button',
-      'aria-current': section === id ? 'page' : undefined,
-      onClick: () => controller.choose(id)
-    },
-      React.createElement('svg', {
-        viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
-        strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true
-      }, React.createElement('path', { d: sectionIcon(id) })),
-      React.createElement('span', { hidden: wide === false }, t(id)))))
+    navGroups.map((group, groupIndex) => React.createElement(React.Fragment, { key: groupIndex },
+      wide === false || !group.label ? null : React.createElement('div', { className: 'tod-nav-label' }, t(group.label)),
+      group.items.map(item => {
+        if (typeof item === 'string') return renderSimple(item)
+        const expanded = wide !== false && templatesOpen
+        if (wide === false) {
+          return React.createElement('button', {
+            key: item.id,
+            type: 'button',
+            'aria-current': templateActive ? 'page' : undefined,
+            title: t(item.id),
+            onClick: () => controller.choose(item.children?.[0] || item.id)
+          }, navIcon(React, item.id))
+        }
+        return React.createElement('div', { key: item.id, className: 'tod-nav-group' },
+          React.createElement('div', { className: 'tod-nav-parent' },
+            React.createElement('button', {
+              type: 'button',
+              'data-tod-nav-main': '',
+              'aria-current': templateActive ? 'page' : undefined,
+              onClick: () => controller.choose(item.children?.[0] || item.id)
+            }, navIcon(React, item.id), React.createElement('span', null, t(item.id))),
+            React.createElement('button', {
+              type: 'button',
+              className: 'tod-nav-toggle',
+              'aria-label': templatesOpen ? t('navCollapse') : t('navExpand'),
+              'aria-expanded': templatesOpen ? 'true' : 'false',
+              onClick: () => setTemplatesOpen(open => !open)
+            }, React.createElement('svg', {
+              viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true
+            }, React.createElement('path', { d: templatesOpen ? 'M6 9l6 6 6-6' : 'M9 6l6 6-6 6' })))),
+          expanded ? React.createElement('div', { className: 'tod-nav-children' },
+            item.children.map(child => React.createElement('button', {
+              key: child,
+              type: 'button',
+              'aria-current': section === child || (section === 'templates-rules' && child === 'templates') ? 'page' : undefined,
+              onClick: () => controller.choose(child)
+            }, React.createElement('span', null, childLabel(child))))) : null)
+      }))))
+}
+
+function navIcon(React, id) {
+  return React.createElement('svg', {
+    viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true
+  }, React.createElement('path', { d: sectionIcon(id) }))
 }
 
 function activityGlyph(React, selected) {
@@ -419,6 +575,9 @@ function sectionIcon(id) {
     markdown: 'M4 6h16M4 12h10M4 18h16',
     review: 'M8 4h8v3a4 4 0 0 1-8 0zM6 20l2.2-6h7.6L18 20M9 20h6',
     templates: 'M7 4h8l4 4v12H7zM15 4v4h4M9 12h6M9 16h4',
+    'templates-import': 'M12 3v12M8 11l4 4 4-4M5 19h14',
+    rules: 'M8 4h8v4H8zM6 10h12v10H6zM9 14h6M9 17h4',
+    'templates-rules': 'M8 4h8v4H8zM6 10h12v10H6zM9 14h6M9 17h4',
     about: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01'
-  }[id]
+  }[id] || 'M7 4h8l4 4v12H7zM15 4v4h4'
 }

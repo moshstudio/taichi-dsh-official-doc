@@ -6,3 +6,19 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-L001
+    name: 称谓检查
+    severity: P1
+    field: salutation.check
+    expected: 使用规范机关称谓
+    message: 称谓应使用全称或规范化简称
+    standard_ref: "7.3.3"
+  - id: CHK-L002
+    name: 结束语检查
+    severity: P1
+    field: ending.check
+    pattern: 特此函复|请予函复|此函|为荷
+    expected: 包含规范结束语
+    message: 函应以特此函复、请予函复等结束语结尾
+    standard_ref: "7.3.3"

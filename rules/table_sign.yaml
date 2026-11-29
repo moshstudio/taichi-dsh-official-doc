@@ -2,3 +2,34 @@ name: 桌签
 title_prefix: 桌签
 structure:
   - title
+check_rules:
+  - id: CHK-TS001
+    name: 桌签字号检查
+    severity: P0
+    field: title.size
+    expected: 50pt
+    message: 桌签应使用大号字体以确保远距离可读
+    standard_ref: 文种格式
+  - id: CHK-TS002
+    name: 桌签加粗检查
+    severity: P0
+    field: title.bold
+    expected: true
+    message: 桌签文字应加粗显示
+    standard_ref: 文种格式
+fix_rules:
+  - id: FIX-TS001
+    ref_check: CHK-TS001
+    action: set_size
+    target: title
+    value: 50pt
+  - id: FIX-TS002
+    ref_check: CHK-TS002
+    action: set_bold
+    target: title
+    value: true
+  - id: FIX-TS003
+    ref_check: CHK-TS002
+    action: set_alignment
+    target: title
+    value: center

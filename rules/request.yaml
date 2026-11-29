@@ -6,3 +6,19 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-R001
+    name: 请示结语检查
+    severity: P0
+    field: ending.check
+    pattern: 妥否|请批示|请批复|请予批复
+    expected: 使用妥否，请批示等
+    message: 请示应以妥否，请批示、以上请示，请予批复等结语结尾
+    standard_ref: "7.3.3"
+  - id: CHK-R003
+    name: 主送机关检查
+    severity: P1
+    field: header.recipient
+    expected: 主送一个上级机关
+    message: 请示一般只写一个主送机关
+    standard_ref: "7.3.3"

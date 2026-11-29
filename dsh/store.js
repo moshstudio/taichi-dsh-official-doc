@@ -1,7 +1,15 @@
-import { readFile, readdir, mkdir, writeFile, unlink, rename } from 'node:fs/promises'
+import { readFile, readdir, mkdir, writeFile, unlink, rename, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { mergeRules, parseRules } from './rules.js'
 import { DOCUMENT_TYPES, listTypes } from './types.js'
+
+const DEFAULT_ICONS = {
+  notice: '📄', request: '📝', report: '📊', letter: '✉️', meeting: '🗓️', decision: '⚖️',
+  announcement: '📢', notice_public: '📣', opinion: '💡', reply: '✅', minutes: '📋',
+  instruction: '👉', work_plan: '📋', summary: '📝', regulation: '📜', communique: '📰',
+  resolution: '🗳️', command: '⚔️', bill: '📑', bulletin: '🔔', table_sign: '🏷️',
+  technical_proposal: '🔧'
+}
 
 export async function loadRules(packageRoot, dataRoot, type) {
   const common = parseRules(await readFile(join(packageRoot, 'rules', '_common.yaml'), 'utf8'))
@@ -14,26 +22,96 @@ export async function loadRules(packageRoot, dataRoot, type) {
   return mergeRules(common, parseRules(override ?? fallback))
 }
 
+/** 读取官方/用户样式模板（含 sample 示例正文），供模板中心实时排版预览。 */
+export async function loadStyleTemplate(packageRoot, dataRoot, id) {
+  let templateId
+  try { templateId = safeId(id || 'notice') } catch { templateId = 'notice' }
+  const candidates = [
+    join(dataRoot, 'templates', `${templateId}.yaml`),
+    join(packageRoot, 'templates', 'official', `${templateId}.yaml`)
+  ]
+  for (const file of candidates) {
+    const text = await readOptional(file)
+    if (text) return parseRules(text)
+  }
+  return null
+}
+
 export async function listTemplates(packageRoot, dataRoot) {
   const builtin = JSON.parse(await readFile(join(packageRoot, 'templates', 'catalog.json'), 'utf8'))
-  return [...builtin, ...await readJson(join(dataRoot, 'templates.json'), [])]
+  const users = await readJson(join(dataRoot, 'templates.json'), [])
+  const enriched = []
+  for (const item of builtin) {
+    const hasOfficial = await fileExists(join(packageRoot, 'rules', `${item.id}.yaml`))
+    const hasUser = await fileExists(join(dataRoot, 'rules', `${item.id}.yaml`))
+    enriched.push({
+      ...item,
+      icon: item.icon || DEFAULT_ICONS[item.id] || '📄',
+      has_rules: hasOfficial || hasUser,
+      source: 'official',
+      builtin: true
+    })
+  }
+  for (const item of users) {
+    const hasUser = await fileExists(join(dataRoot, 'rules', `${item.id}.yaml`))
+    enriched.push({
+      ...item,
+      icon: item.icon || '📋',
+      category: item.category || '自定义',
+      has_rules: hasUser || Boolean(item.rules),
+      source: 'user',
+      builtin: false
+    })
+  }
+  return enriched
 }
 
 export async function saveTemplate(dataRoot, input) {
   const name = String(input?.name ?? '').trim()
-  const id = normalizeId(input?.id, name)
+  const id = normalizeId(input?.id ?? input?.document_type, name)
   if (!name) throw new Error('模板需要名称')
   const file = join(dataRoot, 'templates.json')
   const templates = await readJson(file, [])
   if (templates.some(item => item.id === id)) throw new Error('模板已存在')
-  const template = { id, name, description: String(input.description ?? ''), category: String(input.category ?? '自定义'), builtin: false }
+  const description = String(input.description ?? '')
+  const icon = String(input.icon ?? '📋')
+  const template = {
+    id,
+    name,
+    description,
+    category: String(input.category ?? '自定义'),
+    icon,
+    builtin: false
+  }
   await mkdir(dataRoot, { recursive: true })
   await writeFile(file, JSON.stringify([...templates, template], null, 2))
-  if (input.rules) {
+  const yamlText = resolveRulesYaml(input, name, id)
+  if (yamlText) {
     await mkdir(join(dataRoot, 'rules'), { recursive: true })
-    await writeFile(join(dataRoot, 'rules', `${id}.yaml`), String(input.rules))
+    await writeFile(join(dataRoot, 'rules', `${id}.yaml`), yamlText)
   }
-  return template
+  return { ...template, has_rules: Boolean(yamlText), source: 'user' }
+}
+
+function resolveRulesYaml(input, name, id) {
+  if (input?.rules) return String(input.rules)
+  if (input?.yaml_content && typeof input.yaml_content === 'object') {
+    return objectToYaml({
+      ...input.yaml_content,
+      name: input.yaml_content.name || name,
+      document_type: id
+    })
+  }
+  if (Array.isArray(input?.check_rules) && input.check_rules.length) {
+    return objectToYaml({
+      name,
+      document_type: id,
+      structure: ['title', 'body', 'signature', 'date'],
+      check_rules: input.check_rules,
+      fix_rules: input.fix_rules || []
+    })
+  }
+  return null
 }
 
 export async function updateTemplateRules(packageRoot, dataRoot, id, rulesText) {
@@ -45,6 +123,23 @@ export async function updateTemplateRules(packageRoot, dataRoot, id, rulesText) 
   return { id: templateId, saved: true }
 }
 
+export async function getTemplateRulesText(packageRoot, dataRoot, id) {
+  const templateId = safeId(id)
+  const templates = await listTemplates(packageRoot, dataRoot)
+  const meta = templates.find(item => item.id === templateId)
+  if (!meta) throw new Error('模板不存在')
+  const userText = await readOptional(join(dataRoot, 'rules', `${templateId}.yaml`))
+  const officialText = await readOptional(join(packageRoot, 'rules', `${templateId}.yaml`))
+  const yaml_text = userText ?? officialText ?? ''
+  return {
+    id: templateId,
+    name: meta.name,
+    source: userText ? 'user' : 'official',
+    yaml_text,
+    content: yaml_text ? parseRules(yaml_text) : {}
+  }
+}
+
 export async function deleteUserTemplate(dataRoot, id) {
   const templateId = safeId(id)
   const file = join(dataRoot, 'templates.json')
@@ -54,6 +149,113 @@ export async function deleteUserTemplate(dataRoot, id) {
   await writeFile(file, JSON.stringify(next, null, 2))
   try { await unlink(join(dataRoot, 'rules', `${templateId}.yaml`)) } catch { /* optional */ }
   return { id: templateId, deleted: true }
+}
+
+export async function listRuleFiles(packageRoot, dataRoot, source = 'all') {
+  const result = []
+  if (source === 'all' || source === 'official') {
+    result.push(...await collectRules(join(packageRoot, 'rules'), 'official'))
+  }
+  if (source === 'all' || source === 'user') {
+    result.push(...await collectRules(join(dataRoot, 'rules'), 'user'))
+  }
+  return result
+}
+
+async function collectRules(dir, source_type) {
+  let names = []
+  try { names = await readdir(dir) } catch { return [] }
+  const items = []
+  for (const name of names.sort()) {
+    if (!name.endsWith('.yaml') || name.startsWith('_')) continue
+    const key = name.replace(/\.yaml$/i, '')
+    const path = join(dir, name)
+    const info = await stat(path)
+    let display = key
+    try {
+      const parsed = parseRules(await readFile(path, 'utf8'))
+      display = parsed.name || parsed.template_name || key
+    } catch { /* keep key */ }
+    items.push({
+      key,
+      name: display,
+      source_type,
+      path,
+      size: info.size,
+      enabled: true
+    })
+  }
+  return items
+}
+
+export async function getRuleContent(packageRoot, dataRoot, key, sourceType = 'all') {
+  const id = safeId(key)
+  const candidates = []
+  if (sourceType === 'all' || sourceType === 'user') {
+    candidates.push(['user', join(dataRoot, 'rules', `${id}.yaml`)])
+  }
+  if (sourceType === 'all' || sourceType === 'official') {
+    candidates.push(['official', join(packageRoot, 'rules', `${id}.yaml`)])
+  }
+  for (const [source_type, path] of candidates) {
+    const text = await readOptional(path)
+    if (text == null) continue
+    return {
+      key: id,
+      source_type,
+      yaml_text: text,
+      content: parseRules(text)
+    }
+  }
+  return null
+}
+
+export async function importRule(dataRoot, key, yamlText) {
+  const id = safeId(key)
+  const text = String(yamlText ?? '').trim()
+  if (!text) throw new Error('YAML 内容不能为空')
+  let parsed
+  try { parsed = parseRules(text) } catch (error) {
+    throw new Error(error instanceof Error ? error.message : 'YAML 无效')
+  }
+  await mkdir(join(dataRoot, 'rules'), { recursive: true })
+  await writeFile(join(dataRoot, 'rules', `${id}.yaml`), text.endsWith('\n') ? text : `${text}\n`)
+  const file = join(dataRoot, 'templates.json')
+  const templates = await readJson(file, [])
+  if (!templates.some(item => item.id === id)) {
+    const name = parsed.name || parsed.template_name || id
+    templates.push({
+      id,
+      name,
+      description: String(parsed.description || '导入的自定义规则'),
+      category: '自定义',
+      icon: '📋',
+      builtin: false
+    })
+    await mkdir(dataRoot, { recursive: true })
+    await writeFile(file, JSON.stringify(templates, null, 2))
+  }
+  return { success: true, key: id }
+}
+
+export async function exportRule(packageRoot, dataRoot, key, sourceType = 'all') {
+  const rule = await getRuleContent(packageRoot, dataRoot, key, sourceType)
+  if (!rule) throw new Error('规则不存在')
+  return { key: rule.key, source_type: rule.source_type, yaml_text: rule.yaml_text }
+}
+
+export async function deleteUserRule(dataRoot, key) {
+  const id = safeId(key)
+  const path = join(dataRoot, 'rules', `${id}.yaml`)
+  if (!(await fileExists(path))) throw new Error('只能删除用户规则')
+  await unlink(path)
+  const file = join(dataRoot, 'templates.json')
+  const templates = await readJson(file, [])
+  const next = templates.filter(item => item.id !== id)
+  if (next.length !== templates.length) {
+    await writeFile(file, JSON.stringify(next, null, 2))
+  }
+  return { success: true, key: id }
 }
 
 export async function listHistory(dataRoot) {
@@ -159,6 +361,50 @@ async function readOptional(file) {
 
 async function readJson(file, fallback) {
   try { return JSON.parse(await readFile(file, 'utf8')) } catch { return fallback }
+}
+
+async function fileExists(path) {
+  try {
+    await stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function objectToYaml(value, indent = 0) {
+  const pad = '  '.repeat(indent)
+  if (Array.isArray(value)) {
+    if (!value.length) return `${pad}[]\n`
+    return value.map(item => {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const entries = Object.entries(item)
+        if (!entries.length) return `${pad}- {}\n`
+        const [firstKey, firstVal] = entries[0]
+        const head = `${pad}- ${firstKey}: ${formatScalar(firstVal)}\n`
+        const rest = entries.slice(1).map(([key, val]) => {
+          if (val && typeof val === 'object') return `${pad}  ${key}:\n${objectToYaml(val, indent + 2)}`
+          return `${pad}  ${key}: ${formatScalar(val)}\n`
+        }).join('')
+        return head + rest
+      }
+      return `${pad}- ${formatScalar(item)}\n`
+    }).join('')
+  }
+  if (value && typeof value === 'object') {
+    return Object.entries(value).map(([key, val]) => {
+      if (val && typeof val === 'object') return `${pad}${key}:\n${objectToYaml(val, indent + 1)}`
+      return `${pad}${key}: ${formatScalar(val)}\n`
+    }).join('')
+  }
+  return `${pad}${formatScalar(value)}\n`
+}
+
+function formatScalar(value) {
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  const text = String(value ?? '')
+  if (/[:#\n]|^\s|\s$/.test(text)) return JSON.stringify(text)
+  return text
 }
 
 function normalizeId(id, name) {

@@ -7,7 +7,7 @@ export async function request(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body)
   })
   const payload = await response.json()
-  if (!response.ok) throw new Error(payload?.error || '请求失败')
+  if (!response.ok) throw new Error(payload?.error || 'request_failed')
   return payload
 }
 
@@ -16,14 +16,18 @@ export function download(file) {
   const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })
   const link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download = file.filename || '公文.docx'
+  link.download = file.filename || 'document.docx'
   link.click()
   URL.revokeObjectURL(link.href)
   return file
 }
 
-export function failed(error) {
-  return { kind: 'error', text: error instanceof Error ? error.message : '处理失败' }
+const GENERIC_ERRORS = new Set(['request_failed', 'process_failed', '请求失败', '处理失败'])
+
+export function failed(error, fallback) {
+  const text = error instanceof Error ? error.message : ''
+  if (!text || GENERIC_ERRORS.has(text)) return { kind: 'error', text: fallback || text || 'request_failed' }
+  return { kind: 'error', text }
 }
 
 function normalizeBytes(value) {

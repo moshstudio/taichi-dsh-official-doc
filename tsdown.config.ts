@@ -24,7 +24,11 @@ export default defineConfig([
     inputOptions: { platform: 'browser' },
     clean: false,
     dts: false,
-    deps: { neverBundle: platformModules },
+    deps: {
+      neverBundle: platformModules,
+      alwaysBundle: [/^@dnd-kit\//],
+      onlyBundle: [/^@dnd-kit\//]
+    },
     define: {
       'process.env.NODE_ENV': JSON.stringify('production'),
       'import.meta.env.MODE': JSON.stringify('production')

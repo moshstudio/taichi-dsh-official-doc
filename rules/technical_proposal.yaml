@@ -5,3 +5,17 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-TP001
+    name: 正文字号检查（技术方案）
+    severity: P0
+    field: body.size
+    expected: 14pt
+    message: 技术方案正文应使用四号字（14pt）
+    standard_ref: 文种格式
+fix_rules:
+  - id: FIX-TP001
+    ref_check: CHK-TP001
+    action: set_size
+    target: body
+    value: 14pt

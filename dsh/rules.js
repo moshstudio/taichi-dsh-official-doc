@@ -1,7 +1,35 @@
 import { parse as parseYaml } from 'yaml'
 import { inferRole } from './roles.js'
 import { checkSemantic } from './semantic.js'
+import { resolveStandardRef } from './standard-refs.js'
 import { TYPE_ALIASES } from './types.js'
+
+export { applyLayoutConfig, applyTypography } from './layout-config.js'
+export { modelToMarkdown } from './markdown-serialize.js'
+export { parseMarkdown } from './markdown-parse.js'
+
+const CHECK_ALIAS = {
+  'page-size': ['CHK-C018', 'CHK-C042', 'CHK-C001', 'CHK-C011', 'CHK-C002', 'CHK-C003'],
+  'page-margin': ['CHK-C001', 'CHK-C011', 'CHK-C002', 'CHK-C003'],
+  'body-font': ['CHK-C004'],
+  'body-size': ['CHK-C005'],
+  'title-font': ['CHK-C007'],
+  'title-align': ['CHK-C021'],
+  'title-size': ['CHK-C008'],
+  'heading1-font': ['CHK-C009'],
+  'heading2-font': ['CHK-C010'],
+  'heading1-size': ['CHK-C014'],
+  'heading2-size': ['CHK-C015'],
+  'heading3-font': ['CHK-C019'],
+  'heading4-font': ['CHK-C041'],
+  'heading4': ['CHK-C041'],
+  'CHK-Q001': ['CHK-R001'],
+  'CHK-R001': ['CHK-RPT001'],
+  'CHK-Y001': ['CHK-RP002'],
+  'CHK-L001': ['CHK-L002']
+}
+const MARGIN_IDS = new Set(['CHK-C001', 'CHK-C002', 'CHK-C003', 'CHK-C011'])
+const PAGE_SIZE_IDS = new Set(['CHK-C018', 'CHK-C042'])
 
 export function detectType(filename) {
   const name = String(filename ?? '')
@@ -21,10 +49,121 @@ export function mergeRules(common, specific) {
     ...common,
     ...specific,
     common: deepMerge(common.common ?? {}, specific.common ?? {}),
+    layout: deepMerge(common.layout ?? {}, specific.layout ?? {}),
     structure: specific.structure?.length ? specific.structure : (common.structure ?? []),
-    check_rules: [...(common.check_rules ?? []), ...(specific.check_rules ?? [])],
+    check_rules: dedupeByField([...(common.check_rules ?? []), ...(specific.check_rules ?? [])]),
     fix_rules: [...(common.fix_rules ?? []), ...(specific.fix_rules ?? [])]
   }
+}
+
+function dedupeByField(rules) {
+  const byField = new Map()
+  const rest = []
+  for (const rule of rules) {
+    const field = rule?.field
+    if (!field) {
+      rest.push(rule)
+      continue
+    }
+    byField.set(field, rule)
+  }
+  return [...byField.values(), ...rest]
+}
+
+function collapseBlankParagraphs(paragraphs) {
+  const next = []
+  let index = 0
+  while (index < paragraphs.length) {
+    if (String(paragraphs[index].text ?? '').trim()) {
+      next.push(paragraphs[index])
+      index += 1
+      continue
+    }
+    let end = index
+    while (end < paragraphs.length && !String(paragraphs[end].text ?? '').trim()) end += 1
+    if (end - index > 1) next.push(paragraphs[index])
+    index = end
+  }
+  return next
+}
+
+const PUNCT_MAP = { ',': '，', ':': '：', ';': '；', '?': '？', '!': '！', '(': '（', ')': '）', '[': '【', ']': '】' }
+
+function normalizePunctuation(text) {
+  let result = ''
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    const mapped = PUNCT_MAP[char]
+    if (!mapped) {
+      result += char
+      continue
+    }
+    if ('()[]'.includes(char)) {
+      result += mapped
+      continue
+    }
+    const prev = text[index - 1] ?? ''
+    const next = text[index + 1] ?? ''
+    const ascii = value => value !== '' && value.charCodeAt(0) < 128 && value.trim() !== ''
+    result += ascii(prev) && ascii(next) ? char : mapped
+  }
+  return result
+    .replace(/([\u4e00-\u9fff])\.(?=[^\d]|$)/g, '$1。')
+    .replace(/([，。；：！？）】])\s{2,}/g, '$1')
+    .replace(/\s+([，。；：！？])/g, '$1')
+}
+
+function normalizeHeadings(model) {
+  for (const paragraph of model.paragraphs ?? []) {
+    const text = String(paragraph.text ?? '').trim()
+    if (!text) continue
+    let next = text
+    if (paragraph.role === 'heading1') {
+      const match = text.match(/^(\d+)[、，](.+)/)
+      const cn = match ? arabicToChinese(Number(match[1])) : ''
+      if (cn) next = `${cn}、${match[2]}`
+    } else if (paragraph.role === 'heading2') {
+      const match = text.match(/^\(([一二三四五六七八九十]+)\)(.*)/)
+      if (match) next = `（${match[1]}）${match[2]}`
+    } else if (paragraph.role === 'heading3') {
+      const match = text.match(/^(\d+)[．。](.+)/)
+      if (match) next = `${match[1]}.${match[2]}`
+    } else if (paragraph.role === 'heading4') {
+      const match = text.match(/^\((\d+)\)(.*)/)
+      if (match) next = `（${match[1]}）${match[2]}`
+    }
+    if (next !== text) paragraph.text = next
+  }
+}
+
+function arabicToChinese(number) {
+  if (number < 1 || number > 99) return ''
+  const digits = '零一二三四五六七八九十'
+  if (number <= 10) return digits[number]
+  if (number < 20) return number % 10 ? `十${digits[number % 10]}` : '十'
+  const tens = Math.floor(number / 10)
+  const ones = number % 10
+  return `${digits[tens]}十${ones ? digits[ones] : ''}`
+}
+
+function stripMarkdownMarks(text) {
+  return text
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/<br\s*\/?>/gi, '')
+}
+
+function roleNameOf(target) {
+  return {
+    doc_title: 'title',
+    heading_1: 'heading1',
+    heading_2: 'heading2',
+    heading_3: 'heading3',
+    heading_4: 'heading4'
+  }[target] || target
 }
 
 function deepMerge(base, extra) {
@@ -38,61 +177,9 @@ function deepMerge(base, extra) {
 }
 
 export function checkModel(model, rules) {
-  const expected = rules.common ?? {}
   const issues = []
-  const page = model.page ?? {}
-  const margin = expected.page ?? {}
-
-  if (page.widthMm !== expected.page?.width_mm || page.heightMm !== expected.page?.height_mm) {
-    issues.push(issue('page-size', 'P0', '页面尺寸', 'page.size', pageLabel(page), '改为 A4', '公文用 A4', '7.1'))
-  }
-  if ([page.top, page.bottom, page.left, page.right].some((value, index) =>
-    value !== [margin.margin_top_mm, margin.margin_bottom_mm, margin.margin_left_mm, margin.margin_right_mm][index])) {
-    issues.push(issue('page-margin', 'P1', '页边距', 'page.margin', pageMarginLabel(page),
-      '按标准页边距修复', '页边距按 GB/T 9704', '7.1'))
-  }
-
-  for (const paragraph of model.paragraphs ?? []) {
-    const role = paragraph.role
-    if (role === 'title') {
-      if (paragraph.font !== expected.title?.font) {
-        issues.push(issue('title-font', 'P0', '标题字体', 'title.font', paragraph.text,
-          `改为${expected.title?.font}`, '标题使用方正小标宋简体', '7.3.2', paragraph))
-      }
-      if (paragraph.align !== expected.title?.align) {
-        issues.push(issue('title-align', 'P1', '标题对齐', 'title.align', paragraph.text,
-          '改为居中', '标题居中', '7.3.2', paragraph))
-      }
-      if (expected.title?.size_pt && paragraph.size !== expected.title.size_pt) {
-        issues.push(issue('title-size', 'P1', '标题字号', 'title.size', paragraph.text,
-          `改为${expected.title.size_pt}磅`, '标题字号不符', '7.3.2', paragraph))
-      }
-    }
-    if (role === 'body') {
-      if (paragraph.font !== expected.body?.font) {
-        issues.push(issue('body-font', 'P0', '正文字体', 'body.font', paragraph.text,
-          `改为${expected.body?.font}`, '正文使用仿宋', '7.3.3', paragraph))
-      }
-      if (paragraph.size !== expected.body?.size_pt) {
-        issues.push(issue('body-size', 'P0', '正文字号', 'body.size', paragraph.text,
-          '改为三号', '正文使用三号字', '7.3.3', paragraph))
-      }
-    }
-    if (role.startsWith('heading')) {
-      const heading = expected[role] ?? expected.heading ?? {}
-      if (heading.font && paragraph.font !== heading.font) issues.push(issue(`${role}-font`, 'P2', '层次标题字体', `${role}.font`, paragraph.text, `改为${heading.font}`, '层次标题字体不符', '7.3.3', paragraph))
-      if (heading.size_pt && paragraph.size !== heading.size_pt) issues.push(issue(`${role}-size`, 'P2', '层次标题字号', `${role}.size`, paragraph.text, `改为${heading.size_pt}磅`, '层次标题字号不符', '7.3.3', paragraph))
-      continue
-    }
-    if (role === 'heading' && expected.heading?.font && paragraph.font !== expected.heading.font) {
-      issues.push(issue('heading-font', 'P2', '层次标题字体', 'heading.font', paragraph.text,
-        `改为${expected.heading.font}`, '层次标题字体不符', '7.3.3', paragraph))
-    }
-    for (const field of ['font', 'size_pt', 'align']) {
-      const configured = expected[role]?.[field]
-      const actual = field === 'size_pt' ? paragraph.size : paragraph[field]
-      if (configured != null && actual !== configured) issues.push(issue(`${role}-${field === 'size_pt' ? 'size' : field}`, field === 'font' ? 'P0' : 'P1', `${roleName(role)}${field === 'font' ? '字体' : field === 'size_pt' ? '字号' : '对齐'}`, `${role}.${field}`, paragraph.text, `改为${configured}`, `${roleName(role)}格式不符`, '7.3.3', paragraph))
-    }
+  for (const rule of rules.check_rules ?? []) {
+    if (rule?.id) checkRule(model, rule, issues)
   }
 
   const roles = new Set((model.paragraphs ?? []).map(item => item.role))
@@ -103,161 +190,536 @@ export function checkModel(model, rules) {
     }
   }
 
-  for (const rule of rules.check_rules ?? []) {
-    if (!rule?.id || issues.some(item => item.id === rule.id || item.rule_id === rule.id)) continue
-    if (rule.field === 'ending.check') {
-      const lastBody = [...(model.paragraphs ?? [])].reverse().find(item => item.role === 'body')
-      const text = lastBody?.text ?? ''
-      if (text && !/特此通知|特此报告|请批复|此复|为荷/.test(text)) {
-        issues.push(issue(rule.id, rule.severity || 'P2', rule.name || rule.id, rule.field,
-          text.slice(0, 40), rule.expected || '补充规范结语', rule.message || '结语不规范', rule.standard_ref || ''))
-      }
-    }
-  }
-
   issues.push(...checkSemantic(model))
   return issues
 }
 
+function checkRule(model, rule, issues) {
+  const field = String(rule.field || '')
+  if (field === 'ending.check') {
+    const lastBody = [...(model.paragraphs ?? [])].reverse().find(item => item.role === 'body' && item.text)
+    const text = lastBody?.text ?? ''
+    const pattern = rule.pattern
+      ? new RegExp(rule.pattern)
+      : /特此通知|特此报告|请批复|此复|为荷|特此通报|特此通告|特此公告/
+    if (text && !pattern.test(text)) {
+      issues.push(issue(rule.id, rule.severity || 'P2', rule.name || rule.id, field,
+        text.slice(0, 40), rule.expected || '补充规范结语', rule.message || '结语不规范', rule.standard_ref || ''))
+    }
+    return
+  }
+  if (field === 'salutation.check') {
+    const recipient = (model.paragraphs ?? []).find(item => item.role === 'recipient' && String(item.text || '').trim())
+    const text = String(recipient?.text ?? '').replace(/[：:]\s*$/, '').trim()
+    if (!text) return
+    if (text.length < 3 || !ORG_SUFFIX_RE.test(text)) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        text.slice(0, 40), rule.expected || '使用机关全称或规范化简称', rule.message || '称谓不规范', rule.standard_ref || ''))
+    }
+    return
+  }
+  if (field === 'header.recipient') {
+    const text = (model.paragraphs ?? []).filter(item => item.role === 'recipient').map(item => item.text).join('、')
+    const parts = text.split(/[、，,；;]/).map(item => item.replace(/[：:]\s*$/, '').trim()).filter(Boolean)
+    if (parts.length > 1) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        text.slice(0, 40), rule.expected || '主送一个上级机关', rule.message || '请示一般只写一个主送机关', rule.standard_ref || ''))
+    }
+    return
+  }
+
+  const [scope, prop] = field.split('.')
+  if (!scope || !prop) return
+  if (scope === 'page') {
+    const page = model.page ?? {}
+    const key = prop === 'width' ? 'widthMm' : prop === 'height' ? 'heightMm' : prop
+    const actual = page[key]
+    if (actual == null) return
+    if (!sameValue(actual, rule.expected, prop)) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        pageLabel(page), String(rule.expected), rule.message || '', rule.standard_ref || '', null, 'document'))
+    }
+    return
+  }
+  if (scope === 'pageNumber') {
+    const pageNumber = model.page?.pageNumber
+    if (!pageNumber) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        '缺少页码', rule.expected || '补充页码', rule.message || '文档缺少页码', rule.standard_ref || '', null, 'page-number'))
+      return
+    }
+    const actual = pageNumber[prop]
+    if (actual == null) return
+    if (!sameValue(actual, rule.expected, prop)) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        String(actual), String(rule.expected), rule.message || '', rule.standard_ref || '', null, 'page-number'))
+    }
+    return
+  }
+
+  ;(model.paragraphs ?? []).forEach((paragraph, index) => {
+    if (paragraph.role !== scope) return
+    if (prop === 'bold') {
+      const actual = paragraph.bold === true
+      const expected = rule.expected === true || rule.expected === 'true'
+      if (actual !== expected) {
+        issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+          paragraph.text, expected ? '标题加粗' : '取消加粗', rule.message || '', rule.standard_ref || '', paragraph, `paragraph:${index}`))
+      }
+      return
+    }
+    const actual = readProp(paragraph, prop)
+    if (actual == null || actual === '') return
+    if (!sameValue(actual, rule.expected, prop)) {
+      issues.push(issue(rule.id, rule.severity || 'P1', rule.name || rule.id, field,
+        paragraph.text, `改为${rule.expected}`, rule.message || '', rule.standard_ref || '', paragraph, `paragraph:${index}`))
+    }
+  })
+}
+
+function readProp(paragraph, prop) {
+  if (prop === 'font') return paragraph.font
+  if (prop === 'size') return paragraph.size
+  if (prop === 'align') return paragraph.align
+  if (prop === 'line') return paragraph.line
+  if (prop === 'indent') return paragraph.firstLineIndent
+  if (prop === 'bold') return paragraph.bold
+  return undefined
+}
+
+const ORG_SUFFIX_RE = /(委员会|人民政府|办公室|中心|集团|公司|局|厅|部|委|办|院|会|署|府|司|处|科)$/
+
+function measure(value) {
+  const number = Number(String(value ?? '').replace(/pt|mm|em/gi, '').trim())
+  return Number.isFinite(number) ? number : NaN
+}
+
+function sameValue(actual, expected, prop) {
+  if (prop === 'font') return sameFont(actual, expected)
+  if (prop === 'line') return Math.abs(measure(actual) - measure(expected)) <= 1
+  if (prop === 'bold') return Boolean(actual) === (expected === true || expected === 'true')
+  if (prop === 'size' || prop === 'indent' || prop === 'top' || prop === 'bottom' || prop === 'left' || prop === 'right' || prop === 'width' || prop === 'height') {
+    return Math.abs(measure(actual) - measure(expected)) <= (prop === 'size' ? 0.1 : 0.6)
+  }
+  return String(actual) === String(expected)
+}
+
+function sameFont(actual, expected) {
+  const norm = value => String(value ?? '').replace(/_GB2312/g, '').replace(/\s/g, '').toLowerCase()
+  return norm(actual) === norm(expected)
+}
+
 export function applyFixes(model, rules, selected = null) {
-  const allow = selected ? new Set(selected) : null
+  const allow = expandSelection(selected)
   const next = structuredClone(model)
   next.meta = { ...(next.meta ?? {}), type: next.type || next.meta?.type }
-  const page = rules.common?.page ?? {}
-  const actions = new Set((rules.fix_rules ?? []).map(item => item.action))
-  if (actions.has('page') && (!allow || allow.has('page-size') || allow.has('page-margin'))) {
-    next.page = {
-      widthMm: page.width_mm,
-      heightMm: page.height_mm,
+  const common = rules.common ?? {}
+  for (const fix of rules.fix_rules ?? []) {
+    if (!shouldApply(fix, allow)) continue
+    applyOne(next, fix, common)
+  }
+  return next
+}
+
+function expandSelection(selected) {
+  if (!selected) return null
+  const allow = new Set()
+  for (const id of selected) {
+    allow.add(id)
+    for (const mapped of CHECK_ALIAS[id] ?? []) allow.add(mapped)
+  }
+  return allow
+}
+
+function shouldApply(fix, allow) {
+  if (!allow) return fix.action !== 'heading4'
+  if (allow.has(fix.id)) return true
+  if (fix.action === 'set_page_margins') return [...MARGIN_IDS].some(id => allow.has(id))
+  if (fix.action === 'set_page_size') return [...PAGE_SIZE_IDS].some(id => allow.has(id))
+  if (fix.action === 'heading4') return allow.has('CHK-C041') || allow.has('heading4')
+  if (fix.action === 'page') return allow.has('page-size') || allow.has('page-margin') || [...MARGIN_IDS, ...PAGE_SIZE_IDS].some(id => allow.has(id))
+  if (fix.action === 'body') return allow.has('body-font') || allow.has('body-size') || allow.has('CHK-C004') || allow.has('CHK-C005')
+  if (fix.action === 'title') return allow.has('title-font') || allow.has('title-align') || allow.has('title-size')
+  if (String(fix.action || '').startsWith('heading') && !fix.ref_check) return allow.has(`${fix.action}-font`) || allow.has(`${fix.action}-size`) || allow.has(fix.action)
+  return Boolean(fix.ref_check) && allow.has(fix.ref_check)
+}
+
+function applyOne(model, fix, common) {
+  const page = common.page ?? {}
+  if (fix.action === 'set_page_size' || fix.action === 'page') {
+    model.page = {
+      ...(model.page ?? {}),
+      widthMm: page.width_mm ?? 210,
+      heightMm: page.height_mm ?? 297,
+      ...(fix.action === 'page'
+        ? {
+          top: page.margin_top_mm,
+          bottom: page.margin_bottom_mm,
+          left: page.margin_left_mm,
+          right: page.margin_right_mm
+        }
+        : {})
+    }
+    if (fix.action === 'page') return
+  }
+  if (fix.action === 'set_page_margins') {
+    model.page = {
+      ...(model.page ?? {}),
       top: page.margin_top_mm,
       bottom: page.margin_bottom_mm,
       left: page.margin_left_mm,
       right: page.margin_right_mm
     }
+    return
   }
-  for (const paragraph of next.paragraphs ?? []) {
-    if (paragraph.role === 'title' && actions.has('title') && (!allow || allow.has('title-font') || allow.has('title-align') || allow.has('title-size'))) {
-      paragraph.font = rules.common?.title?.font
-      paragraph.size = rules.common?.title?.size_pt
-      paragraph.align = rules.common?.title?.align
+  if (fix.action === 'set_page_number') {
+    model.page = {
+      ...(model.page ?? {}),
+      pageNumber: { ...(model.page?.pageNumber ?? {}), font: '宋体', size: 14, align: 'center', show: true }
     }
-    if (paragraph.role === 'body' && actions.has('body') && (!allow || allow.has('body-font') || allow.has('body-size'))) {
-      paragraph.font = rules.common?.body?.font
-      paragraph.size = rules.common?.body?.size_pt
-      paragraph.line = rules.common?.body?.line_pt
-      paragraph.firstLineIndent = rules.common?.body?.first_indent_chars
-    }
-    const role = paragraph.role ?? ''
-    if (role.startsWith('heading') && actions.has(role) && (!allow || allow.has(`${role}-font`) || allow.has(`${role}-size`))) {
-      const heading = rules.common?.[role] ?? rules.common?.heading ?? {}
-      paragraph.font = heading.font || paragraph.font
-      paragraph.size = heading.size_pt || paragraph.size
+    return
+  }
+  if (fix.action === 'remove_extra_spaces') {
+    for (const paragraph of model.paragraphs ?? []) paragraph.text = String(paragraph.text ?? '').replace(/ {2,}/g, ' ')
+    return
+  }
+  if (fix.action === 'remove_extra_blank_lines') {
+    model.paragraphs = collapseBlankParagraphs(model.paragraphs ?? [])
+    return
+  }
+  if (fix.action === 'normalize_punctuation') {
+    for (const paragraph of model.paragraphs ?? []) paragraph.text = normalizePunctuation(String(paragraph.text ?? ''))
+    return
+  }
+  if (fix.action === 'normalize_headings') {
+    normalizeHeadings(model)
+    return
+  }
+  if (fix.action === 'convert_markdown' || fix.action === 'strip_markdown') {
+    model.paragraphs = (model.paragraphs ?? []).flatMap(paragraph => {
+      const text = stripMarkdownMarks(String(paragraph.text ?? ''))
+      if (/^[-*_]{3,}$/.test(text.trim())) return []
+      return [{ ...paragraph, text }]
+    })
+    return
+  }
+  const legacy = fix.action === 'title' || fix.action === 'body' || /^heading[1-4]$/.test(fix.action || '')
+  const role = fix.action === 'heading4' ? 'heading4' : (legacy ? fix.action : roleNameOf(fix.target))
+  const spec = common[role] ?? common.heading ?? {}
+  for (const paragraph of model.paragraphs ?? []) {
+    if (paragraph.role !== role) continue
+    if (fix.action === 'set_font' || fix.action === 'heading4') paragraph.font = fix.value || spec.font || '仿宋_GB2312'
+    if (fix.action === 'set_size') paragraph.size = Number(String(fix.value).replace(/pt$/, ''))
+    if (fix.action === 'set_alignment') paragraph.align = fix.value
+    if (fix.action === 'set_line_spacing') paragraph.line = Number(String(fix.value).replace(/pt$/, ''))
+    if (fix.action === 'set_indent') paragraph.firstLineIndent = Number(String(fix.value).replace(/em$/, ''))
+    if (fix.action === 'set_bold') paragraph.bold = fix.value === true || fix.value === 'true'
+    if (legacy && fix.action !== 'heading4') {
+      if (spec.font) paragraph.font = spec.font
+      if (spec.size_pt) paragraph.size = spec.size_pt
+      if (spec.align) paragraph.align = spec.align
+      if (spec.line_pt) paragraph.line = spec.line_pt
+      if (spec.first_indent_chars != null) paragraph.firstLineIndent = spec.first_indent_chars
     }
   }
-  return next
 }
 
-export function parseMarkdown(markdown, type = 'notice') {
-  const lines = String(markdown ?? '').replace(/\r\n/g, '\n').split('\n')
-  const paragraphs = []
-  const tables = []
-  let index = 0
-  while (index < lines.length) {
-    const text = lines[index].trim()
-    if (!text) { index += 1; continue }
-    if (text.includes('|') && index + 1 < lines.length && /^\|?\s*:?-{3,}/.test(lines[index + 1].trim())) {
-      const headers = splitRow(text)
-      index += 2
-      const rows = []
-      while (index < lines.length && lines[index].includes('|')) rows.push(splitRow(lines[index++].trim()))
-      tables.push({ headers, rows })
-      paragraphs.push({ role: 'body', text: `[表格 ${headers.join(' / ')}]`, font: '仿宋_GB2312', size: 16, align: 'left', tableIndex: tables.length - 1 })
-      continue
+/** 按规则注入版头/红线/版记；已有版头或版记时不重复注入。 */
+export function applyFormalChrome(model, rules = {}) {
+  const layout = rules.layout?.formal ?? {}
+  if (layout.enabled === false) return model
+  const paragraphs = [...(model.paragraphs ?? [])]
+  const roles = new Set(paragraphs.map(item => item.role))
+  if (!roles.has('header_org') && !roles.has('red_line')) {
+    const header = []
+    const org = String(layout.issuing_org ?? '××××××文件').trim()
+    if (org) {
+      header.push({
+        role: 'header_org', text: org, font: '方正小标宋简体', size: 30, align: 'center', color: '#E00000'
+      })
     }
-    const heading = text.match(/^(#{1,6})\s+(.*)$/)
-    if (heading) {
-      const level = heading[1].length
-      paragraphs.push(level === 1
-        ? { role: 'title', text: stripMd(heading[2]), font: '方正小标宋简体', size: 22, align: 'center' }
-        : { role: `heading${Math.min(level - 1, 4)}`, headingLevel: Math.min(level - 1, 4), text: stripMd(heading[2]), font: level === 2 ? '黑体' : '楷体_GB2312', size: 16, align: 'left' })
-      index += 1
-      continue
+    const number = String(layout.document_number ?? '').trim()
+    if (number) {
+      header.push({
+        role: 'header_number', text: number, font: '仿宋_GB2312', size: 16, align: 'center'
+      })
     }
-    const list = text.match(/^[-*+]\s+(.*)$/)
-    if (list) {
-      paragraphs.push({ role: 'body', text: list[2], font: '仿宋_GB2312', size: 16, align: 'justify', line: 28, firstLineIndent: 2 })
-      index += 1
-      continue
-    }
-    paragraphs.push(roleFromText(stripMd(text), null))
-    index += 1
+    header.push({ role: 'red_line', text: '', font: '仿宋_GB2312', size: 16, align: 'center' })
+    paragraphs.unshift(...header)
   }
-  return { type, page: standardPage(), paragraphs, tables, meta: { type, layoutProfile: 'formal' } }
+  if (!roles.has('footer_line') && !roles.has('footer_info')) {
+    const footer = [{ role: 'footer_line', text: '', font: '仿宋_GB2312', size: 14, align: 'center' }]
+    const cc = String(layout.cc ?? '').trim()
+    if (cc) {
+      footer.push({
+        role: 'cc', text: cc.startsWith('抄送') ? cc : `抄送：${cc}`, font: '仿宋_GB2312', size: 14, align: 'left'
+      })
+    }
+    const printer = String(layout.printer ?? '').trim()
+    const printDate = String(layout.print_date ?? chineseToday()).trim()
+    if (printer || printDate) {
+      footer.push({
+        role: 'footer_info',
+        text: `${printer}${printer && printDate ? '　' : ''}${printDate}印发`,
+        font: '仿宋_GB2312',
+        size: 14,
+        align: 'right'
+      })
+    }
+    paragraphs.push(...footer)
+  }
+  return {
+    ...model,
+    paragraphs,
+    meta: { ...(model.meta ?? {}), layoutProfile: model.meta?.layoutProfile || 'formal', chrome: true }
+  }
 }
 
-export function sampleModel(type, name) {
+function chineseToday() {
+  const now = new Date()
+  return `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日`
+}
+
+/** 按官方样式模板 sample 生成预览模型；无 sample 时回退到通用示例。 */
+export function sampleModel(type, name, styleTemplate = null) {
+  const sample = styleTemplate?.sample
+  if (sample && (sample.title || (sample.paragraphs && sample.paragraphs.length))) {
+    return {
+      type,
+      page: pageFromStyle(styleTemplate),
+      paragraphs: paragraphsFromSample(sample, styleTemplate.styles || {}, type),
+      tables: [],
+      meta: {
+        type,
+        layoutProfile: type === 'table_sign' ? 'table_sign' : 'formal',
+        templateName: styleTemplate.name || name
+      }
+    }
+  }
   const title = name || '示例公文'
   return {
     type,
     page: standardPage(),
     paragraphs: [
       { role: 'title', text: title, font: '方正小标宋简体', size: 22, align: 'center' },
-      { role: 'recipient', text: '各有关单位：', font: '仿宋', size: 16, align: 'left' },
-      { role: 'body', text: '　　现将有关事项通知如下。', font: '仿宋', size: 16, align: 'justify', line: 28, firstLineIndent: 2 },
-      { role: 'body', text: '　　特此通知。', font: '仿宋', size: 16, align: 'justify', line: 28, firstLineIndent: 2 },
-      { role: 'signature', text: '发文机关名称', font: '仿宋', size: 16, align: 'right' },
-      { role: 'date', text: '2026年11月25日', font: '仿宋', size: 16, align: 'right' }
+      { role: 'recipient', text: '各有关单位：', font: '仿宋_GB2312', size: 16, align: 'left' },
+      { role: 'body', text: '现将有关事项通知如下。', font: '仿宋_GB2312', size: 16, align: 'justify', line: 28, firstLineIndent: 2 },
+      { role: 'body', text: '特此通知。', font: '仿宋_GB2312', size: 16, align: 'justify', line: 28, firstLineIndent: 2 },
+      { role: 'signature', text: '发文机关名称', font: '仿宋_GB2312', size: 16, align: 'right' },
+      { role: 'date', text: '2026年11月25日', font: '仿宋_GB2312', size: 16, align: 'right' }
     ],
     tables: [],
     meta: { type, layoutProfile: 'formal' }
   }
 }
 
-function splitRow(line) {
-  return line.replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => stripMd(cell.trim()))
+function isSampleRecipient(text) {
+  if (!/[:：]$/.test(text)) return false
+  if (/[，,；;。！？]/.test(text)) return false
+  if (text.length > 36) return false
+  if (/^(时间|地点|主持人|出席|缺席|记录)/.test(text)) return false
+  if (/^[一二三四五六七八九十\d]/.test(text)) return false
+  return true
 }
 
-function stripMd(text) {
-  return String(text).replace(/\*\*(.*?)\*\*/g, '$1').replace(/\*(.*?)\*/g, '$1').replace(/`([^`]+)`/g, '$1')
-}
-
-function roleFromText(text, align = 'left') {
-  const value = String(text ?? '').trim()
-  const role = inferRole(value, align).role
-  const heading = /^heading([1-4])$/.exec(role)
-  if (heading) {
-    const level = Number(heading[1])
-    const font = level === 1 ? '黑体' : level === 2 ? '楷体_GB2312' : '仿宋_GB2312'
-    return { role, headingLevel: level, text: value, font, size: 16, align: 'left' }
+function pageFromStyle(styleTemplate) {
+  const margins = styleTemplate?.page?.margins || {}
+  return {
+    widthMm: 210,
+    heightMm: 297,
+    top: parseMarginMm(margins.top, 37),
+    bottom: parseMarginMm(margins.bottom, 35),
+    left: parseMarginMm(margins.left, 28),
+    right: parseMarginMm(margins.right, 26)
   }
-  const styled = {
-    title: { font: '方正小标宋简体', size: 22, align: 'center' },
-    issuer: { font: '楷体_GB2312', size: 16, align: 'right' },
-    date: { font: '仿宋_GB2312', size: 16, align: 'right' },
-    signature: { font: '仿宋_GB2312', size: 16, align: 'right' }
-  }[role]
-  if (styled) return { role, text: value, ...styled }
-  if (role === 'body') return { role, text: value, font: '仿宋_GB2312', size: 16, align: 'justify', line: 28, firstLineIndent: 2 }
-  return { role, text: value, font: '仿宋_GB2312', size: 16, align: 'left' }
+}
+
+function parsePt(value, fallback = 16) {
+  if (value == null || value === '') return fallback
+  const n = Number(String(value).replace(/pt/i, '').trim())
+  return Number.isFinite(n) ? n : fallback
+}
+
+function parseMarginMm(value, fallback) {
+  if (value == null || value === '') return fallback
+  const text = String(value).trim()
+  const n = Number(text.replace(/cm|mm/i, '').trim())
+  if (!Number.isFinite(n)) return fallback
+  return /cm/i.test(text) ? n * 10 : n
+}
+
+function styleFields(def = {}, defaults = {}) {
+  const fields = {
+    font: def.font_east_asia || defaults.font || '仿宋_GB2312',
+    size: parsePt(def.size, defaults.size ?? 16),
+    align: def.alignment || defaults.align || 'left'
+  }
+  if (def.bold ?? defaults.bold) fields.bold = true
+  const line = def.line_spacing != null ? parsePt(def.line_spacing, defaults.line ?? 28) : defaults.line
+  if (line != null) fields.line = line
+  if (def.first_line_indent != null) {
+    const raw = String(def.first_line_indent)
+    fields.firstLineIndent = /em/i.test(raw)
+      ? Number(raw.replace(/em/i, '').trim()) || defaults.firstLineIndent || 2
+      : defaults.firstLineIndent
+  } else if (defaults.firstLineIndent != null) {
+    fields.firstLineIndent = defaults.firstLineIndent
+  }
+  return fields
+}
+
+function paragraphsFromSample(sample, styles, type) {
+  const titleStyle = styleFields(styles.title, { font: '方正小标宋简体', size: 22, align: 'center' })
+  const bodyStyle = styleFields(styles.body, {
+    font: type === 'table_sign' ? '方正小标宋简体' : '仿宋_GB2312',
+    size: type === 'table_sign' ? 50 : 16,
+    align: type === 'table_sign' ? 'center' : 'justify',
+    line: type === 'table_sign' ? undefined : 28,
+    firstLineIndent: type === 'table_sign' ? undefined : 2,
+    bold: type === 'table_sign'
+  })
+  const subtitleStyle = styleFields(styles.subtitle, { font: '黑体', size: 16, align: 'left', bold: true, line: 28 })
+  const sigStyle = styleFields(styles.signature, { font: '仿宋_GB2312', size: 16, align: 'right' })
+
+  const lines = (sample.paragraphs || []).map(item => String(item ?? ''))
+  const trimmed = lines.map(item => item.trim())
+  const paragraphs = []
+
+  if (sample.title) {
+    paragraphs.push({
+      role: 'title',
+      text: String(sample.title),
+      font: titleStyle.font,
+      size: titleStyle.size,
+      align: titleStyle.align || 'center',
+      ...(titleStyle.bold ? { bold: true } : {})
+    })
+  }
+
+  if (type === 'table_sign') {
+    for (const text of trimmed) {
+      if (!text) continue
+      paragraphs.push({
+        role: 'body',
+        text,
+        font: bodyStyle.font,
+        size: bodyStyle.size,
+        align: 'center',
+        bold: true
+      })
+    }
+    return paragraphs
+  }
+
+  let dateIdx = -1
+  let sigIdx = -1
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    if (!trimmed[i]) continue
+    if (dateIdx < 0 && /年.+月.+日/.test(trimmed[i])) {
+      dateIdx = i
+      continue
+    }
+    if (dateIdx >= 0 && sigIdx < 0) {
+      sigIdx = i
+      break
+    }
+    if (sigIdx < 0 && /^（单位名称）$/.test(trimmed[i])) {
+      sigIdx = i
+      break
+    }
+  }
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const text = trimmed[i]
+    if (!text) continue
+
+    if (i === dateIdx) {
+      paragraphs.push({
+        role: 'date',
+        text,
+        font: sigStyle.font,
+        size: sigStyle.size,
+        align: 'right'
+      })
+      continue
+    }
+    if (i === sigIdx) {
+      paragraphs.push({
+        role: 'signature',
+        text,
+        font: sigStyle.font,
+        size: sigStyle.size,
+        align: 'right'
+      })
+      continue
+    }
+
+    const inferred = inferRole(text)
+    if (String(inferred.role || '').startsWith('heading')) {
+      const level = inferred.level || Number(String(inferred.role).slice(-1)) || 1
+      const font = level === 1
+        ? (subtitleStyle.font || '黑体')
+        : level === 2
+          ? '楷体_GB2312'
+          : '仿宋_GB2312'
+      paragraphs.push({
+        role: `heading${level}`,
+        headingLevel: level,
+        text,
+        font,
+        size: 16,
+        align: 'left',
+        ...(level === 1 || level === 3 ? { bold: true } : {}),
+        ...(subtitleStyle.line != null ? { line: subtitleStyle.line } : {})
+      })
+      continue
+    }
+
+    if (isSampleRecipient(text)) {
+      paragraphs.push({
+        role: 'recipient',
+        text,
+        font: bodyStyle.font,
+        size: bodyStyle.size,
+        align: 'left'
+      })
+      continue
+    }
+
+    const isMeta = /^(时间|地点|主持人|出席人员|缺席人员|记录人)[:：]/.test(text)
+    paragraphs.push({
+      role: 'body',
+      text,
+      font: bodyStyle.font,
+      size: bodyStyle.size,
+      align: isMeta ? 'left' : (bodyStyle.align || 'justify'),
+      ...(bodyStyle.line != null ? { line: bodyStyle.line } : {}),
+      ...(!isMeta && bodyStyle.firstLineIndent != null ? { firstLineIndent: bodyStyle.firstLineIndent } : {})
+    })
+  }
+
+  return paragraphs
 }
 
 function standardPage() {
   return { widthMm: 210, heightMm: 297, top: 37, bottom: 35, left: 28, right: 26 }
 }
 
-function issue(id, severity, name, field, original, fix, message, standardRef = '', paragraph = null) {
+function issue(id, severity, name, field, original, fix, message, standardRef = '', paragraph = null, location = '') {
   return {
     id,
     rule_id: id,
     severity,
+    check_type: 'format',
     name,
     field,
+    location: location || 'document',
     original: String(original ?? '').slice(0, 120),
     fix,
     suggestion: fix,
+    reason: message || fix,
     message: message || fix,
-    standard_ref: standardRef,
-    paragraphIndex: paragraph ? undefined : undefined,
+    standard_ref: resolveStandardRef(id, standardRef),
     selected: true
   }
 }
@@ -286,6 +748,12 @@ function roleName(role) {
     attachment: '附件说明',
     issuer: '签发人',
     colophon: '版记',
-    cc: '抄送'
+    cc: '抄送',
+    header_org: '发文机关标志',
+    header_number: '发文字号',
+    header_signer: '签发人',
+    red_line: '红色分隔线',
+    footer_line: '版记分隔线',
+    footer_info: '印发信息'
   }[role] ?? role
 }

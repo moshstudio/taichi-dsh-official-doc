@@ -1,36 +1,134 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { apply, HOST_SELECTOR, seatSidebarForTest } from '../src/client/plugin.js'
-import { draftToSession, takeSessionMarkdown } from '../src/client/session.js'
+import { copy } from '../src/client/copy.js'
+import { apply, documentUpdateFrom, HOST_SELECTOR, seatSidebarForTest } from '../src/client/plugin.js'
+import { resolveSelection, selectionKey } from '../src/client/ai-model.js'
+import { runAi } from '../src/client/session.js'
+import { applyAiSelection, groupIssues } from '../src/client/views.js'
 
-test('提示词写入当前会话，已有不同草稿时不覆盖', () => {
-  const drafts = []
-  const input = {
-    state: { getSnapshot: () => ({ draft: drafts.at(-1) ?? '' }) },
-    setDraft: value => drafts.push(value),
-    focus() {}
+test('runAi 调用页内 AI 接口并返回文本', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, '/api/plugin/taichi_official_doc/ai')
+    assert.equal(JSON.parse(init.body).action, 'polish')
+    assert.equal(JSON.parse(init.body).model, undefined)
+    return {
+      ok: true,
+      json: async () => ({ text: '# 通知\n正文' })
+    }
   }
-  const ctx = { get: () => ({ input }) }
-  assert.deepEqual(draftToSession(ctx, '润色这段'), { written: true })
-  assert.equal(drafts[0], '润色这段')
-  assert.deepEqual(draftToSession(ctx, '润色这段'), { written: false })
-  assert.throws(() => draftToSession(ctx, '另一段'), /已有草稿/)
-  assert.throws(() => draftToSession({ get: () => ({}) }, '润色'), /没有可用/)
+  try {
+    assert.deepEqual(await runAi('polish', '请润色'), { text: '# 通知\n正文' })
+  } finally {
+    globalThis.fetch = previous
+  }
 })
 
-test('从会话回复取回 Markdown', () => {
-  const ctx = {
-    get: () => ({
-      input: {
-        messages: () => [
-          { role: 'user', content: '请润色' },
-          { role: 'assistant', content: '```markdown\n# 通知\n正文\n```' }
-        ]
-      }
+test('runAi 请求体携带宿主 selection', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, '/api/plugin/taichi_official_doc/ai')
+    assert.deepEqual(JSON.parse(init.body), {
+      action: 'polish',
+      prompt: '请润色',
+      selection: { provider: 'taichi', model: 'chat-b' },
+      provider: 'taichi',
+      model: 'chat-b'
     })
+    return {
+      ok: true,
+      json: async () => ({
+        text: '# 通知\n正文',
+        model: 'chat-b',
+        provider: 'taichi',
+        selection: { provider: 'taichi', model: 'chat-b' }
+      })
+    }
   }
-  assert.equal(takeSessionMarkdown(ctx), '# 通知\n正文')
-  assert.throws(() => takeSessionMarkdown({ get: () => ({ input: { messages: () => [] } }) }), /没有可取回/)
+  try {
+    assert.deepEqual(
+      await runAi('polish', '请润色', { provider: 'taichi', model: 'chat-b' }),
+      {
+        text: '# 通知\n正文',
+        model: 'chat-b',
+        provider: 'taichi',
+        selection: { provider: 'taichi', model: 'chat-b' }
+      }
+    )
+  } finally {
+    globalThis.fetch = previous
+  }
+})
+
+test('AI 分析结果不会覆盖校审作业', () => {
+  assert.deepEqual(documentUpdateFrom({
+    text: '{"summary":"ok"}',
+    issues: [{ original: '甲', suggestion: '乙' }],
+    model: 'chat-a',
+    summary: 'ok'
+  }), { job: null, model: null })
+  const job = { id: 'job-1', issues: [{ id: 'CHK' }], model: { paragraphs: [{ text: '正文' }] } }
+  assert.equal(documentUpdateFrom(job).job, job)
+  assert.deepEqual(documentUpdateFrom(job).model.paragraphs[0].text, '正文')
+})
+
+test('Markdown 改写包含精简和公文化', () => {
+  assert.equal(copy.zh.concise, '精简')
+  assert.equal(copy.zh.formal, '公文化')
+  assert.match(copy.zh.dropMeta, /8 MiB/)
+})
+
+test('resolveSelection 保留合法偏好并在失效时回退首项', () => {
+  const catalog = {
+    groups: [{ id: 'taichi', models: [{ id: 'chat-a', name: 'A' }, { id: 'chat-b', name: 'B' }] }],
+    selection: { provider: 'taichi', model: 'chat-a' }
+  }
+  assert.deepEqual(resolveSelection({ provider: 'taichi', model: 'chat-b' }, catalog), { provider: 'taichi', model: 'chat-b' })
+  assert.deepEqual(resolveSelection({ provider: 'taichi', model: 'missing' }, catalog), { provider: 'taichi', model: 'chat-a' })
+  assert.equal(resolveSelection(null, { groups: [] }), null)
+  assert.equal(selectionKey({ provider: 'taichi', model: 'chat-b' }), 'taichi::chat-b')
+})
+
+test('应用 AI 建议后刷新校审结果并清掉已选项', () => {
+  const result = { id: 'job-1', issues: [{ id: 'old' }], model: { paragraphs: [{ text: '今日' }] } }
+  const aiIssues = [
+    { original: '今日', suggestion: '明日' },
+    { original: '保留', suggestion: '不动' }
+  ]
+  const next = applyAiSelection(result, {
+    id: 'job-1',
+    issues: [{ id: 'CHK-C023' }],
+    model: { paragraphs: [{ text: '明日' }] }
+  }, aiIssues, [0])
+  assert.equal(next.result.issues[0].id, 'CHK-C023')
+  assert.equal(next.result.model.paragraphs[0].text, '明日')
+  assert.equal(next.aiIssues.length, 1)
+  assert.equal(next.aiIssues[0].original, '保留')
+  assert.deepEqual(next.aiSelected, [])
+})
+
+test('校审问题按规则号分组', () => {
+  const groups = groupIssues([
+    { id: 'CHK-C004', rule_id: 'CHK-C004', severity: 'P0', name: '正文字体', original: '甲' },
+    { id: 'CHK-C004', rule_id: 'CHK-C004', severity: 'P0', name: '正文字体', original: '乙' },
+    { id: 'CHK-C007', rule_id: 'CHK-C007', severity: 'P0', name: '标题字体', original: '标题' }
+  ])
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0].items.length, 2)
+  assert.equal(groups[0].rule_id, 'CHK-C004')
+})
+
+test('runAi 在空结果时报错', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ text: '   ' })
+  })
+  try {
+    await assert.rejects(() => runAi('polish', '请润色'), /没有返回可用内容/)
+  } finally {
+    globalThis.fetch = previous
+  }
 })
 
 function stubDomAndReact() {
@@ -108,7 +206,13 @@ function stubDomAndReact() {
     }
     if (name === 'react-dom') return { createPortal: (node) => node }
     if (name === '@deepseek-ai/dsh-client-ui-primitives') {
-      return { Button: (props) => ({ type: 'button', props }) }
+      return {
+        Button: (props) => ({ type: 'button', props }),
+        Input: (props) => ({ type: 'input', props }),
+        Menu: (props) => ({ type: 'menu', props }),
+        MenuItemButton: (props) => ({ type: 'menuitem', props }),
+        IconChevronDownOutlineRegular: () => null
+      }
     }
     throw new Error(name)
   }

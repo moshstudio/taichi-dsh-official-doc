@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { parse } from "yaml";
 // dsh/zip.js
@@ -115,8 +115,44 @@ function replaceZipEntries(bytes, replacements) {
 		centralHeader.writeUInt32LE(localOffsetOut, 42);
 		centrals.push(centralHeader, name, centralExtra, comment);
 	}
+	let added = 0;
+	for (const [name, content] of replacements) {
+		if (archive.entries.has(name)) continue;
+		outputOffset = appendZipEntry(name, content, locals, centrals, outputOffset);
+		added += 1;
+	}
 	const centralSize = centrals.reduce((sum, chunk) => sum + chunk.length, 0);
-	return finishZip(locals, centrals, outputOffset, archive.entries.size, centralSize);
+	return finishZip(locals, centrals, outputOffset, archive.entries.size + added, centralSize);
+}
+function appendZipEntry(name, content, locals, centrals, outputOffset) {
+	const nameBytes = Buffer.from(name);
+	const data = Buffer.from(content);
+	const packed = deflateRawSync(data);
+	const crc = crc32(data);
+	const flags = 2048;
+	const local = Buffer.alloc(30);
+	local.writeUInt32LE(LOCAL, 0);
+	local.writeUInt16LE(20, 4);
+	local.writeUInt16LE(flags, 6);
+	local.writeUInt16LE(8, 8);
+	local.writeUInt32LE(crc, 14);
+	local.writeUInt32LE(packed.length, 18);
+	local.writeUInt32LE(data.length, 22);
+	local.writeUInt16LE(nameBytes.length, 26);
+	const central = Buffer.alloc(46);
+	central.writeUInt32LE(CENTRAL, 0);
+	central.writeUInt16LE(20, 4);
+	central.writeUInt16LE(20, 6);
+	central.writeUInt16LE(flags, 8);
+	central.writeUInt16LE(8, 10);
+	central.writeUInt32LE(crc, 16);
+	central.writeUInt32LE(packed.length, 20);
+	central.writeUInt32LE(data.length, 24);
+	central.writeUInt16LE(nameBytes.length, 28);
+	central.writeUInt32LE(outputOffset, 42);
+	locals.push(local, nameBytes, packed);
+	centrals.push(central, nameBytes);
+	return outputOffset + local.length + nameBytes.length + packed.length;
 }
 function finishZip(locals, centrals, offset, entryCount, knownCentralSize) {
 	const centralSize = knownCentralSize ?? centrals.reduce((sum, chunk) => sum + chunk.length, 0);
@@ -231,7 +267,8 @@ function inferRole(text, align = "left", size = 0) {
 }
 // dsh/docx.js
 async function readDocx(bytes) {
-	const xmlBytes = readZipEntries(bytes).get("word/document.xml");
+	const entries = readZipEntries(bytes);
+	const xmlBytes = entries.get("word/document.xml");
 	if (!xmlBytes) throw new Error("docx 文件没有正文 XML");
 	const xml = decoder().decode(xmlBytes);
 	const section = xml.match(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/)?.[0] ?? "";
@@ -247,6 +284,8 @@ async function readDocx(bytes) {
 		left: twipToMm(attr(section, "w:pgMar", "w:left")),
 		right: twipToMm(attr(section, "w:pgMar", "w:right"))
 	};
+	const pageNumber = readPageNumber(entries, section);
+	if (pageNumber) page.pageNumber = pageNumber;
 	paragraphs.map(({ xmlOriginal, original, id }) => ({
 		id,
 		xml: xmlOriginal,
@@ -271,24 +310,34 @@ async function writeDocx(model) {
 	const prepared = applyDocumentParts(model);
 	const sourceBytes = prepared?.meta?.sourceBytes;
 	if (sourceBytes) return patchDocx(Buffer.from(sourceBytes, "base64"), prepared);
-	const body = [
-		(prepared.paragraphs ?? []).map(writeParagraph).join(""),
-		(prepared.tables ?? []).map(writeTable).join(""),
-		writeSection(prepared.page ?? {}, prepared.meta?.parts ?? [])
-	].join("");
+	const parts = prepared.meta?.parts ?? [];
+	const settingsXml = prepared.meta?.settingsXml;
+	const body = [writeBody(prepared), writeSection(prepared.page ?? {}, parts)].join("");
 	return createZip([
-		["[Content_Types].xml", contentTypes(prepared.meta?.parts ?? [])],
+		["[Content_Types].xml", contentTypes(parts, { settings: !!settingsXml })],
 		["_rels/.rels", rootRels()],
 		["word/document.xml", documentXml(body)],
-		["word/_rels/document.xml.rels", documentRels(prepared.meta?.parts ?? [])],
-		...prepared.meta?.parts ?? []
+		["word/_rels/document.xml.rels", documentRels(parts, { settings: !!settingsXml })],
+		...parts,
+		...settingsXml ? [["word/settings.xml", settingsXml]] : []
 	]);
 }
 async function patchDocx(bytes, model) {
-	const source = readZipEntries(bytes).get("word/document.xml");
+	const entries = readZipEntries(bytes);
+	const source = entries.get("word/document.xml");
 	if (!source) throw new Error("docx 中没有正文");
-	const xml = decoder().decode(source);
-	return replaceZipEntries(bytes, /* @__PURE__ */ new Map([["word/document.xml", Buffer.from(patchDocumentXml(xml, model))]]));
+	const prepared = applyDocumentParts(model);
+	const parts = prepared.meta?.parts ?? [];
+	let xml = patchDocumentXml(decoder().decode(source), prepared);
+	const rels = mergeDocumentRels(entries.get("word/_rels/document.xml.rels")?.toString() ?? "", parts);
+	if (parts.length) xml = ensureSectionChrome(xml, rels.refs, prepared.page?.pageNumber);
+	const replacements = /* @__PURE__ */ new Map([["word/document.xml", Buffer.from(xml)]]);
+	if (parts.length) {
+		for (const [name, content] of parts) replacements.set(name, Buffer.from(content));
+		replacements.set("[Content_Types].xml", Buffer.from(mergeContentTypes(entries.get("[Content_Types].xml")?.toString() ?? "", parts)));
+		replacements.set("word/_rels/document.xml.rels", Buffer.from(rels.xml));
+	}
+	return replaceZipEntries(bytes, replacements);
 }
 function blocksOutsideTables(xml, expression) {
 	return [...xml.replace(/<w:tbl\b[\s\S]*?<\/w:tbl>/g, (table) => " ".repeat(table.length)).matchAll(expression)].map((match) => match[0]);
@@ -365,7 +414,7 @@ function patchParagraph(xml, paragraph, original) {
 		});
 	}
 	if (paragraph.font !== original.font || paragraph.size !== original.size) next = next.replace(/<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/g, (run) => patchRunProperties(run, paragraph));
-	if (paragraph.align !== original.align && /<w:jc\b[^>]*\/>/.test(next)) next = next.replace(/<w:jc\b[^>]*\/>/, `<w:jc w:val="${escapeXml(paragraph.align)}"/>`);
+	if (paragraph.align !== original.align && /<w:jc\b[^>]*\/>/.test(next)) next = next.replace(/<w:jc\b[^>]*\/>/, `<w:jc w:val="${escapeXml(docxAlign(paragraph.align))}"/>`);
 	if (paragraph.firstLineIndent !== original.firstLineIndent && /<w:ind\b[^>]*\/>/.test(next)) next = next.replace(/<w:ind\b[^>]*\/>/, `<w:ind w:firstLine="${Math.round(Number(paragraph.firstLineIndent) * 480)}"/>`);
 	return next;
 }
@@ -389,48 +438,293 @@ function patchTable(xml, table) {
 		return value == null ? `<w:t${attributes}></w:t>` : `<w:t${attributes}>${escapeXml(value)}</w:t>`;
 	});
 }
+function writeBody(model) {
+	const paragraphs = model.paragraphs ?? [];
+	const tables = model.tables ?? [];
+	const used = /* @__PURE__ */ new Set();
+	const stampXml = model.meta?.stampRel?.id ? writeStampParagraph(model.meta.stampRel.id) : "";
+	const stampPage = Number(model.meta?.layout?.stamp?.page || 0);
+	let stampPlaced = false;
+	let output = "";
+	for (const item of paragraphs) {
+		if (item.tableIndex != null && tables[item.tableIndex]) {
+			output += writeTable(tables[item.tableIndex]);
+			used.add(item.tableIndex);
+			continue;
+		}
+		output += writeParagraph(item);
+		if (stampXml && stampPage === 1 && item.role === "red_line") {
+			output += stampXml;
+			stampPlaced = true;
+		}
+	}
+	for (let index = 0; index < tables.length; index++) if (!used.has(index)) output += writeTable(tables[index]);
+	if (stampXml && !stampPlaced) output += stampXml;
+	return output;
+}
+function writeRun(text, { font, size, bold, color } = {}) {
+	const east = escapeXml(font ?? "");
+	const sz = Math.round(Number(size ?? 16) * 2);
+	return `<w:r><w:rPr><w:rFonts w:eastAsia="${east}" w:ascii="Times New Roman" w:hAnsi="Times New Roman"/>${bold ? "<w:b/><w:bCs/>" : ""}${color ? `<w:color w:val="${escapeXml(String(color).replace(/^#/, "").toUpperCase())}"/>` : ""}<w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr><w:t xml:space="preserve">${escapeXml(text ?? "")}</w:t></w:r>`;
+}
+function paragraphBorder(item) {
+	if (item.role === "red_line") return "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"18\" w:space=\"1\" w:color=\"C00000\"/></w:pBdr>";
+	if (item.role === "footer_line") return "<w:pBdr><w:top w:val=\"single\" w:sz=\"12\" w:space=\"1\" w:color=\"000000\"/></w:pBdr>";
+	return "";
+}
+/** 默认版心宽（210-28-26mm）twips，签发人右对齐制表位。 */
+const SIGNER_RIGHT_TAB_TWIPS = 8845;
 function writeParagraph(item) {
-	const font = escapeXml(item.font ?? "");
-	const size = Math.round(Number(item.size ?? 16) * 2);
-	const indent = item.firstLineIndent ? `<w:ind w:firstLine="${Math.round(item.firstLineIndent * 480)}"/>` : "";
-	return `<w:p><w:pPr><w:jc w:val="${escapeXml(item.align ?? "left")}"/>${indent}</w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="${font}" w:ascii="${font}"/><w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${escapeXml(item.text ?? "")}</w:t></w:r></w:p>`;
+	const font = item.font ?? "";
+	const size = item.size ?? 16;
+	const first = item.firstLineIndent != null && Number(item.firstLineIndent) > 0 ? ` w:firstLine="${Math.round(Number(item.firstLineIndent) * 480)}"` : "";
+	const left = item.leftIndent != null && Number(item.leftIndent) > 0 ? ` w:left="${Math.round(Number(item.leftIndent) * 480)}"` : "";
+	const indent = first || left ? `<w:ind${left}${first}/>` : "";
+	const line = item.lineSpacing ?? item.line;
+	const spacing = line != null && Number(line) > 0 ? `<w:spacing w:line="${Math.round(Number(line) * 20)}" w:lineRule="exact"/>` : item.role === "red_line" ? "<w:spacing w:before=\"160\" w:after=\"360\"/>" : item.role === "footer_line" ? "<w:spacing w:before=\"360\" w:after=\"160\"/>" : "";
+	const border = paragraphBorder(item);
+	const align = docxAlign(item.align, { signer: item.signer });
+	const tabs = item.signer ? `<w:tabs><w:tab w:val="right" w:pos="${SIGNER_RIGHT_TAB_TWIPS}"/></w:tabs>` : "";
+	let runsXml = "";
+	if (item.signer) runsXml = writeRun(item.text || "", {
+		font,
+		size,
+		bold: item.bold,
+		color: item.color
+	}) + "<w:r><w:tab/></w:r>" + writeRun(`签发人：${item.signer}`, {
+		font,
+		size
+	});
+	else if (Array.isArray(item.runs) && item.runs.length) runsXml = item.runs.map((run) => writeRun(run.text, {
+		font,
+		size,
+		bold: run.bold || item.bold,
+		color: item.color
+	})).join("");
+	else runsXml = writeRun(item.text ?? "", {
+		font,
+		size,
+		bold: item.bold,
+		color: item.color
+	});
+	return `<w:p><w:pPr>${tabs}<w:jc w:val="${escapeXml(align)}"/>${indent}${spacing}${border}</w:pPr>${runsXml}</w:p>`;
+}
+/** 模型侧常用 CSS justify；OOXML 两端对齐必须是 both，否则 Word 打不开。 */
+function docxAlign(value, { signer } = {}) {
+	if (signer) return "both";
+	const align = value || "left";
+	return align === "justify" || align === "both" ? "both" : align;
 }
 function writeTable(table) {
 	return `<w:tbl>${[table.headers ?? [], ...table.rows ?? []].map((row) => `<w:tr>${row.map((cell) => `<w:tc><w:p><w:r><w:t>${escapeXml(cell)}</w:t></w:r></w:p></w:tc>`).join("")}</w:tr>`).join("")}</w:tbl>`;
 }
+function partReference(name, index) {
+	if (name.startsWith("word/media/")) return "";
+	const id = `rId${index + 2}`;
+	if (name.includes("header")) return `<w:headerReference w:type="default" r:id="${id}"/>`;
+	if (/footer2|even/i.test(name)) return `<w:footerReference w:type="even" r:id="${id}"/>`;
+	if (name.includes("footer")) return `<w:footerReference w:type="default" r:id="${id}"/>`;
+	return "";
+}
 function writeSection(page, parts = []) {
 	const twips = (value) => Math.round(Number(value || 0) * 56.7);
 	const pageNumber = page.pageNumber ? `<w:pgNumType w:start="${Number(page.pageNumber.start || 1)}"/>` : "";
-	return `<w:sectPr>${parts.map(([name], index) => {
-		return `<w:${name.includes("header") ? "hdr" : "ftr"}Reference w:type="default" r:id="rId${index + 2}"/>`;
-	}).join("")}${pageNumber}<w:pgSz w:w="${twips(page.widthMm ?? 210)}" w:h="${twips(page.heightMm ?? 297)}"/><w:pgMar w:top="${twips(page.top)}" w:bottom="${twips(page.bottom)}" w:left="${twips(page.left)}" w:right="${twips(page.right)}"/></w:sectPr>`;
+	return `<w:sectPr>${parts.map(([name], index) => partReference(name, index)).join("")}${pageNumber}<w:pgSz w:w="${twips(page.widthMm ?? 210)}" w:h="${twips(page.heightMm ?? 297)}"/><w:pgMar w:top="${twips(page.top)}" w:bottom="${twips(page.bottom)}" w:left="${twips(page.left)}" w:right="${twips(page.right)}" w:header="${twips(15)}" w:footer="${twips(25)}"/></w:sectPr>`;
+}
+function readPageNumber(entries, section) {
+	for (const name of footerNames(entries)) {
+		const xml = decoder().decode(entries.get(name));
+		if (!/PAGE/.test(xml)) continue;
+		const paragraph = xml.match(/<w:p\b[\s\S]*?PAGE[\s\S]*?<\/w:p>/)?.[0] ?? xml;
+		const align = attr(paragraph, "w:jc", "w:val") || "center";
+		return {
+			font: attr(paragraph, "w:rFonts", "w:eastAsia") || attr(paragraph, "w:rFonts", "w:ascii") || "宋体",
+			size: Number(attr(paragraph, "w:sz", "w:val") || 28) / 2,
+			align: align === "both" ? "justify" : align,
+			show: true,
+			start: Number(attr(section, "w:pgNumType", "w:start") || 1)
+		};
+	}
+	return null;
+}
+function footerNames(entries) {
+	const rels = entries.get("word/_rels/document.xml.rels");
+	const linked = [...(rels ? decoder().decode(rels) : "").matchAll(/Target="([^"]*footer[^"]*)"/g)].map((match) => {
+		const target = match[1].replace(/^\//, "").replace(/^\.\//, "");
+		return target.startsWith("word/") ? target : `word/${target}`;
+	}).filter((name) => entries.has(name));
+	if (linked.length) return linked;
+	return [...entries.keys()].filter((name) => /^word\/footer\d+\.xml$/.test(name));
+}
+function mergeContentTypes(xml, parts) {
+	let next = xml || "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>";
+	for (const [name] of parts) {
+		if (next.includes(`/${name}`)) continue;
+		const override = `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
+		if (next.includes("</Types>")) next = next.replace("</Types>", `${override}</Types>`);
+		else next = next.replace(/<Types\b([^>]*)\/>/, `<Types$1>${override}</Types>`);
+	}
+	return next;
+}
+function mergeDocumentRels(xml, parts) {
+	let next = xml || "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"></Relationships>";
+	const ids = new Set([...next.matchAll(/Id="([^"]+)"/g)].map((match) => match[1]));
+	let serial = 1;
+	const nextId = () => {
+		while (ids.has(`rId${serial}`)) serial += 1;
+		const id = `rId${serial}`;
+		ids.add(id);
+		serial += 1;
+		return id;
+	};
+	const refs = [];
+	const additions = [];
+	for (const [name] of parts) {
+		const target = name.replace(/^word\//, "");
+		const refType = name.includes("header") ? "header" : /footer2|even/i.test(name) ? "footerEven" : "footer";
+		const existing = next.match(new RegExp(`Id="([^"]+)"[^>]*Target="${target}"`))?.[1] || next.match(new RegExp(`Target="${target}"[^>]*Id="([^"]+)"`))?.[1];
+		if (existing) {
+			refs.push({
+				type: refType,
+				id: existing
+			});
+			continue;
+		}
+		const id = nextId();
+		const relationship = name.includes("header") ? "header" : "footer";
+		additions.push(`<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${relationship}" Target="${target}"/>`);
+		refs.push({
+			type: refType,
+			id
+		});
+	}
+	if (additions.length) {
+		if (next.includes("</Relationships>")) next = next.replace("</Relationships>", `${additions.join("")}</Relationships>`);
+		else next = next.replace(/<Relationships\b([^>]*)\/>/, `<Relationships$1>${additions.join("")}</Relationships>`);
+	}
+	return {
+		xml: next,
+		refs
+	};
+}
+function ensureSectionChrome(xml, refs, pageNumber) {
+	const extra = [...refs.filter((ref) => {
+		if (ref.type === "footerEven") return !/w:footerReference[^>]*w:type="even"/.test(xml);
+		if (ref.type === "footer") return !/w:footerReference[^>]*w:type="default"/.test(xml) && !xml.includes("w:ftrReference");
+		if (ref.type === "header") return !xml.includes("w:headerReference") && !xml.includes("w:hdrReference");
+		return !xml.includes(`${ref.type}Reference`);
+	}).map((ref) => {
+		if (ref.type === "footerEven") return `<w:footerReference w:type="even" r:id="${ref.id}"/>`;
+		if (ref.type === "footer") return `<w:footerReference w:type="default" r:id="${ref.id}"/>`;
+		if (ref.type === "header") return `<w:headerReference w:type="default" r:id="${ref.id}"/>`;
+		return `<w:${ref.type}Reference w:type="default" r:id="${ref.id}"/>`;
+	}), pageNumber && !xml.includes("w:pgNumType") ? `<w:pgNumType w:start="${Number(pageNumber.start || 1)}"/>` : ""].join("");
+	if (!extra) return xml;
+	if (/<w:sectPr\b[^>]*\/>/.test(xml)) return xml.replace(/<w:sectPr\b([^>]*)\/>/, `<w:sectPr$1>${extra}</w:sectPr>`);
+	if (/<w:sectPr\b/.test(xml)) return xml.replace(/<w:sectPr\b([^>]*)>/, `<w:sectPr$1>${extra}`);
+	return xml.replace("</w:body>", `<w:sectPr>${extra}</w:sectPr></w:body>`);
 }
 function headerFooter(kind, text, color) {
 	return `<?xml version="1.0" encoding="UTF-8"?><w:${kind} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:rPr>${color ? `<w:color w:val="${escapeXml(color)}"/>` : ""}</w:rPr><w:t>${escapeXml(text)}</w:t></w:r></w:p></w:${kind}>`;
 }
+function pageNumberParagraph(config = {}) {
+	const font = escapeXml(config.font || "宋体");
+	const align = config.align || (config.position === "right-left" ? "right" : "center");
+	const runPr = `<w:rPr><w:rFonts w:eastAsia="${font}" w:ascii="${font}"/><w:sz w:val="28"/></w:rPr>`;
+	return `<w:p><w:pPr><w:jc w:val="${align}"/></w:pPr><w:r>${runPr}<w:t>— </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r>${runPr}<w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r>${runPr}<w:t> —</w:t></w:r></w:p>`;
+}
+function buildFooterXml({ text, color, pageNumber }) {
+	const colorXml = color ? `<w:color w:val="${escapeXml(color)}"/>` : "";
+	return `<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">${text ? `<w:p><w:r><w:rPr>${colorXml}</w:rPr><w:t>${escapeXml(text)}</w:t></w:r></w:p>` : ""}${pageNumber ? pageNumberParagraph(pageNumber) : ""}</w:ftr>`;
+}
+function settingsXmlEvenOdd() {
+	return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:evenAndOddHeaders/></w:settings>";
+}
 function applyDocumentParts(model) {
 	const next = structuredClone(model);
 	const parts = [];
+	const pageNumber = next.page?.pageNumber;
+	const oddEven = pageNumber?.position === "right-left";
 	if (next.header?.text) parts.push(["word/header1.xml", headerFooter("hdr", next.header.text, next.header.color)]);
-	if (next.footer?.text) parts.push(["word/footer1.xml", headerFooter("ftr", next.footer.text, next.footer.color)]);
+	if (pageNumber || next.footer?.text) {
+		parts.push(["word/footer1.xml", buildFooterXml({
+			text: next.footer?.text,
+			color: next.footer?.color,
+			pageNumber: pageNumber ? {
+				...pageNumber,
+				align: oddEven ? "right" : "center"
+			} : null
+		})]);
+		if (oddEven && pageNumber) parts.push(["word/footer2.xml", buildFooterXml({ pageNumber: {
+			...pageNumber,
+			align: "left"
+		} })]);
+	}
+	const stamp = next.meta?.layout?.stamp;
+	let stampRel = null;
+	if (stamp?.image) {
+		const media = decodeDataUrlImage(stamp.image);
+		if (media) {
+			const path = `word/media/stamp.${media.ext}`;
+			parts.push([path, media.bytes]);
+			stampRel = {
+				id: `rId${parts.length + 1}`,
+				target: path.replace(/^word\//, ""),
+				ext: media.ext
+			};
+		}
+	}
 	next.meta = {
 		...next.meta ?? {},
-		parts
+		parts,
+		stampRel,
+		settingsXml: oddEven ? settingsXmlEvenOdd() : null
 	};
 	return next;
 }
+function decodeDataUrlImage(value) {
+	const match = String(value || "").match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+	if (!match) return null;
+	const ext = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+	try {
+		return {
+			ext: ext === "jpeg" ? "jpeg" : "png",
+			bytes: Buffer.from(match[2], "base64")
+		};
+	} catch {
+		return null;
+	}
+}
+/** 页内右下角浮动印章（约 42mm），挂在正文末尾。 */
+function writeStampParagraph(relId) {
+	const cx = 1333500;
+	const cy = 1333500;
+	return `<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251658240" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>4500000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>7000000</wp:posOffset></wp:positionV><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="1" name="印章"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="0" name="stamp"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${escapeXml(relId)}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>`;
+}
 function documentXml(body) {
-	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>${body}</w:body></w:document>`;
 }
-function contentTypes(parts = []) {
-	return `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${parts.map(([name]) => {
-		return `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
-	}).join("")}</Types>`;
-}
-function documentRels(parts = []) {
-	return `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${parts.map(([name], index) => {
+function contentTypes(parts = [], { settings } = {}) {
+	const defaults = /* @__PURE__ */ new Set();
+	const overrides = [];
+	for (const [name] of parts) {
+		if (name.startsWith("word/media/")) {
+			const ext = name.split(".").pop()?.toLowerCase();
+			if (ext === "png") defaults.add("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+			if (ext === "jpeg" || ext === "jpg") defaults.add("<Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>");
+			continue;
+		}
 		const type = name.includes("header") ? "header" : "footer";
-		return `<Relationship Id="rId${index + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${name.replace("word/", "")}"/>`;
+		overrides.push(`<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${type}+xml"/>`);
+	}
+	if (settings) overrides.push("<Override PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\"/>");
+	return `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${[...defaults].join("")}<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>${overrides.join("")}</Types>`;
+}
+function documentRels(parts = [], { settings } = {}) {
+	return `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${settings ? "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\"/>" : ""}${parts.map(([name], index) => {
+		const id = `rId${index + 2}`;
+		if (name.startsWith("word/media/")) return `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${name.replace("word/", "")}"/>`;
+		return `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${name.includes("header") ? "header" : "footer"}" Target="${name.replace("word/", "")}"/>`;
 	}).join("")}</Relationships>`;
 }
 function rootRels() {
@@ -457,79 +751,457 @@ function decodeXml(value) {
 function decoder() {
 	return new TextDecoder("utf-8");
 }
-// dsh/account.js
-const ACTIONS = {
-	polish: 1,
-	deai: 1,
-	analyze: 2,
-	draft: 2
-};
-const DEFAULT_GRANT = 20;
-async function loadAccount(dataRoot) {
-	const stored = await readJson$1(join(dataRoot, "account.json"));
+// dsh/taichi-chat.js
+/** 太极账号网关对话补全。凭据来自宿主注入的 TAICHI_GATEWAY_*。 */
+const CHAT_MODELS_PATH = "/v1/models";
+const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
+const CHAT_TIMEOUT_MS$1 = 12e4;
+function gatewayConfig(env = process.env) {
+	const base = typeof env.TAICHI_GATEWAY_URL === "string" ? env.TAICHI_GATEWAY_URL.trim().replace(/\/$/u, "") : "";
+	const token = typeof env.TAICHI_GATEWAY_ACCESS_TOKEN === "string" ? env.TAICHI_GATEWAY_ACCESS_TOKEN.trim() : "";
 	return {
-		name: stored?.name || "本地账号",
-		balance: Number.isFinite(stored?.balance) ? stored.balance : DEFAULT_GRANT,
-		ledger: Array.isArray(stored?.ledger) ? stored.ledger.slice(0, 20) : []
+		base,
+		token,
+		signedIn: base !== "" && token !== ""
 	};
 }
-async function chargeAccount(dataRoot, action) {
-	const cost = ACTIONS[action];
-	if (!cost) throw new Error("未知的积分操作");
-	const account = await loadAccount(dataRoot);
-	if (account.balance < cost) throw new Error(`积分不足，需要 ${cost}，剩余 ${account.balance}`);
-	const next = {
-		...account,
-		balance: account.balance - cost,
-		ledger: [{
-			action,
-			cost,
-			at: (/* @__PURE__ */ new Date()).toISOString()
-		}, ...account.ledger].slice(0, 20)
-	};
-	await writeAccount(dataRoot, next);
-	return {
-		balance: next.balance,
-		cost
-	};
+function extractMarkdown(text) {
+	const raw = String(text ?? "").trim();
+	return (raw.match(/```(?:markdown|md)?\s*([\s\S]*?)```/i)?.[1] ?? raw).trim();
 }
-async function refundAccount(dataRoot, action) {
-	const cost = ACTIONS[action];
-	if (!cost) throw new Error("未知的积分操作");
-	const account = await loadAccount(dataRoot);
-	const next = {
-		...account,
-		balance: account.balance + cost,
-		ledger: [{
-			action,
-			cost: -cost,
-			at: (/* @__PURE__ */ new Date()).toISOString()
-		}, ...account.ledger].slice(0, 20)
-	};
-	await writeAccount(dataRoot, next);
-	return {
-		balance: next.balance,
-		refunded: cost
-	};
+async function listChatModels(env = process.env, fetchImpl = fetch) {
+	const { base, token, signedIn } = gatewayConfig(env);
+	if (!signedIn) throw new Error("请先登录太极账号后再使用 AI 功能");
+	const response = await fetchImpl(`${base}${CHAT_MODELS_PATH}`, { headers: {
+		accept: "application/json",
+		authorization: `Bearer ${token}`
+	} });
+	const body = await readJson$1(response);
+	if (response.status === 401) throw new Error("请先登录太极账号后再使用 AI 功能");
+	if (!response.ok) throw new Error(errorMessage(body) || "无法获取可用对话模型");
+	return (Array.isArray(body?.data) ? body.data : []).map((item) => typeof item?.id === "string" ? item.id.trim() : "").filter((id) => id && !/image|vision|dall|flux|video/i.test(id));
 }
-async function writeAccount(dataRoot, account) {
-	await mkdir(dataRoot, { recursive: true });
-	const target = join(dataRoot, "account.json");
-	const temporary = `${target}.${process.pid}.tmp`;
-	await writeFile(temporary, JSON.stringify(account));
+async function chatComplete({ env = process.env, model, prompt, system = "你是公文写作助手。按用户要求改写或分析，只输出结果本身。", fetchImpl = fetch, signal } = {}) {
+	const { base, token, signedIn } = gatewayConfig(env);
+	if (!signedIn) throw new Error("请先登录太极账号后再使用 AI 功能");
+	const chosen = String(model ?? "").trim();
+	if (!chosen) throw new Error("没有可用的对话模型");
+	const text = String(prompt ?? "").trim();
+	if (!text) throw new Error("没有可发送的内容");
+	const timeout = AbortSignal.timeout(CHAT_TIMEOUT_MS$1);
+	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	let response;
 	try {
-		await rename(temporary, target);
+		response = await fetchImpl(`${base}${CHAT_COMPLETIONS_PATH}`, {
+			method: "POST",
+			headers: {
+				accept: "application/json",
+				authorization: `Bearer ${token}`,
+				"content-type": "application/json"
+			},
+			body: JSON.stringify({
+				model: chosen,
+				temperature: .4,
+				messages: [{
+					role: "system",
+					content: system
+				}, {
+					role: "user",
+					content: text
+				}]
+			}),
+			signal: combined
+		});
 	} catch (error) {
-		await unlink(temporary).catch(() => {});
-		throw error;
+		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+		throw new Error("太极对话服务暂时不可用");
 	}
+	const body = await readJson$1(response);
+	if (response.status === 401) throw new Error("请先登录太极账号后再使用 AI 功能");
+	if (response.status === 402) throw new Error(errorMessage(body) || "太极账号额度不足");
+	if (!response.ok) throw new Error(errorMessage(body) || "太极对话服务拒绝了这次请求");
+	const content = body?.choices?.[0]?.message?.content;
+	if (typeof content !== "string" || !content.trim()) throw new Error("模型没有返回可用内容");
+	return content.trim();
 }
-async function readJson$1(file) {
+async function readJson$1(response) {
 	try {
-		return JSON.parse(await readFile(file, "utf8"));
+		if (typeof response.json === "function") return await response.json();
+	} catch {
+		return {};
+	}
+	return {};
+}
+function errorMessage(body) {
+	const error = body?.error;
+	if (typeof error === "string" && error.trim()) return error.trim();
+	if (error && typeof error === "object" && typeof error.message === "string" && error.message.trim()) return error.message.trim();
+	if (typeof body?.message === "string" && body.message.trim()) return body.message.trim();
+}
+// dsh/host-llm.js
+/** 与主聊天 / Agent 共用的宿主模型目录与补全。 */
+const SYSTEM = "你是公文写作助手。按用户要求改写或分析，只输出结果本身。";
+const CHAT_TIMEOUT_MS = 12e4;
+/** 与桌面端 ModelSelect 一致：taichi → 账号 → 官方 → 其它。 */
+function orderModelProviders(groups) {
+	const rank = (id) => id === "taichi" ? 0 : id === "deepseek-account" ? 1 : id === "deepseek-official" ? 2 : 3;
+	return [...groups ?? []].sort((left, right) => rank(left.id) - rank(right.id));
+}
+function normalizeSelection(value) {
+	if (!value || typeof value !== "object") return null;
+	const provider = String(value.provider ?? "").trim();
+	const model = String(value.model ?? "").trim();
+	if (!provider || !model) return null;
+	const reasoningEffort = String(value.reasoningEffort ?? "").trim();
+	return reasoningEffort ? {
+		provider,
+		model,
+		reasoningEffort
+	} : {
+		provider,
+		model
+	};
+}
+function readDefaultSelection(agentDefaultModel) {
+	try {
+		return normalizeSelection(agentDefaultModel?.currentSelection?.());
 	} catch {
 		return null;
 	}
+}
+async function saveDefaultSelection(agentDefaultModel, selection) {
+	const next = normalizeSelection(selection);
+	if (!next) throw new Error("请先选择对话模型");
+	if (typeof agentDefaultModel?.saveSelection !== "function") return {
+		selection: next,
+		synced: false
+	};
+	await agentDefaultModel.saveSelection(next);
+	return {
+		selection: next,
+		synced: true
+	};
+}
+/**
+* 从宿主 LLM 注册表构建与 session/modelCatalog 同形的目录。
+* 无 llm 时返回 null，由调用方回退网关列表。
+*/
+async function buildHostModelCatalog(llm, agentDefaultModel) {
+	if (!llm?.listProviders) return null;
+	const providers = llm.listProviders() ?? [];
+	const catalog = await Promise.all(providers.map(async (provider) => {
+		const id = String(provider?.id ?? "").trim();
+		const name = String(provider?.name ?? id).trim() || id;
+		if (!id) return {
+			kind: "failure",
+			failure: {
+				id: "unknown",
+				name: "unknown",
+				message: "empty provider"
+			}
+		};
+		try {
+			const models = await llm.listModels(id);
+			const entries = [];
+			for (const model of models ?? []) {
+				const modelId = String(model?.id ?? "").trim();
+				if (!modelId) continue;
+				let resolved = model;
+				try {
+					if (typeof llm.resolveModelInfo === "function") resolved = await llm.resolveModelInfo(id, modelId) ?? model;
+				} catch {}
+				const reasoning = resolved?.reasoning;
+				entries.push({
+					id: modelId,
+					name: String(resolved?.name ?? model?.name ?? modelId),
+					...resolved?.description ? { description: String(resolved.description) } : {},
+					...resolved?.badge ? { badge: resolved.badge } : {},
+					...reasoning ? { reasoning: {
+						efforts: (reasoning.efforts ?? []).map((effort) => ({
+							id: String(effort.id),
+							name: String(effort.name ?? effort.id),
+							...effort.description ? { description: String(effort.description) } : {}
+						})),
+						...reasoning.defaultEffort === void 0 ? {} : { defaultEffort: reasoning.defaultEffort }
+					} } : {}
+				});
+			}
+			return entries.length ? {
+				kind: "group",
+				group: {
+					id,
+					name,
+					models: entries
+				}
+			} : {
+				kind: "failure",
+				failure: {
+					id,
+					name,
+					message: "no models"
+				}
+			};
+		} catch (error) {
+			return {
+				kind: "failure",
+				failure: {
+					id,
+					name,
+					message: error instanceof Error ? error.message : String(error)
+				}
+			};
+		}
+	}));
+	const groups = orderModelProviders(catalog.flatMap((item) => item.kind === "group" ? [item.group] : []));
+	const failures = catalog.flatMap((item) => item.kind === "failure" ? [item.failure] : []);
+	const selection = readDefaultSelection(agentDefaultModel);
+	const fallback = groups[0]?.models?.[0] ? {
+		provider: groups[0].id,
+		model: groups[0].models[0].id
+	} : null;
+	const chosen = selectionInCatalog(selection, groups) ? selection : fallback;
+	return {
+		groups,
+		failures,
+		selection: chosen,
+		default: chosen,
+		source: "host"
+	};
+}
+function selectionInCatalog(selection, groups) {
+	const next = normalizeSelection(selection);
+	if (!next) return false;
+	return (groups ?? []).some((group) => group.id === next.provider && (group.models ?? []).some((model) => model.id === next.model));
+}
+function resolveSelection({ provider, model, reasoningEffort, selection, catalog, agentDefaultModel } = {}) {
+	const requested = normalizeSelection(selection) ?? normalizeSelection({
+		provider,
+		model,
+		reasoningEffort
+	});
+	const groups = catalog?.groups ?? [];
+	if (requested && (groups.length === 0 || selectionInCatalog(requested, groups))) return requested;
+	const current = readDefaultSelection(agentDefaultModel);
+	if (current && (groups.length === 0 || selectionInCatalog(current, groups))) return current;
+	return normalizeSelection(catalog?.selection ?? catalog?.default);
+}
+/** 通过宿主 llm.stream 补全，路由与主聊天相同。 */
+async function completeWithHostLlm({ llm, selection, prompt, system = SYSTEM, signal } = {}) {
+	const chosen = normalizeSelection(selection);
+	if (!llm?.stream) throw new Error("当前环境没有可用的对话模型");
+	if (!chosen) throw new Error("请先在对话面板里选择一个模型");
+	const timeout = AbortSignal.timeout(CHAT_TIMEOUT_MS);
+	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	let text = "";
+	let reasoning = "";
+	try {
+		const stream = llm.stream({
+			provider: chosen.provider,
+			model: chosen.model,
+			...chosen.reasoningEffort === void 0 ? {} : { reasoningEffort: chosen.reasoningEffort },
+			system,
+			messages: [Object.freeze({
+				id: `tod-${Date.now().toString(36)}`,
+				role: "user",
+				content: [{
+					type: "text",
+					text: String(prompt ?? "")
+				}],
+				source: { kind: "plugin:taichi-dsh-official-doc" }
+			})],
+			temperature: .4,
+			signal: combined
+		});
+		for await (const chunk of stream) if (chunk?.type === "text-delta" && typeof chunk.text === "string") text += chunk.text;
+		else if (chunk?.type === "reasoning-delta" && typeof chunk.text === "string") reasoning += chunk.text;
+		else if (chunk?.type === "finish") {
+			const reason = chunk.reason;
+			if (reason?.kind === "error") {
+				const failure = reason.failure ?? {};
+				throw new Error(typeof failure.message === "string" ? failure.message : "模型调用失败");
+			}
+		} else if (chunk?.type === "error") {
+			const failure = chunk.error ?? chunk.message;
+			throw failure instanceof Error ? failure : new Error(typeof failure === "string" ? failure : "模型调用失败");
+		}
+	} catch (error) {
+		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+		if (error instanceof Error) throw error;
+		throw new Error("对话模型暂时不可用");
+	}
+	const content = text.trim() || reasoning.trim();
+	if (!content) throw new Error("模型没有返回可用内容");
+	return content;
+}
+function tryGetService(ctx, name) {
+	try {
+		return ctx?.get?.(name);
+	} catch {
+		return;
+	}
+}
+// dsh/ai.js
+const ACTIONS = /* @__PURE__ */ new Set([
+	"polish",
+	"deai",
+	"concise",
+	"formal",
+	"analyze",
+	"draft"
+]);
+const MARKDOWN_ACTIONS = /* @__PURE__ */ new Set([
+	"polish",
+	"deai",
+	"concise",
+	"formal",
+	"draft"
+]);
+function normalizeIssue(item) {
+	if (!item || typeof item !== "object") return null;
+	return {
+		severity: String(item.severity || "low"),
+		type: String(item.type || ""),
+		location: String(item.location || ""),
+		original: String(item.original || ""),
+		suggestion: String(item.suggestion || ""),
+		reason: String(item.reason || "")
+	};
+}
+function mapIssues(list) {
+	if (!Array.isArray(list)) return [];
+	return list.map(normalizeIssue).filter(Boolean);
+}
+/** 解析模型返回：支持 JSON 数组，或 { issues, summary } 对象。 */
+function parseAiAnalysis(text) {
+	const source = String(text ?? "").trim();
+	if (!source) return {
+		issues: [],
+		summary: ""
+	};
+	const fenced = source.match(/```(?:json)?\s*([\s\S]*?)```/i);
+	const raw = (fenced ? fenced[1] : source).trim();
+	const tryParse = (candidate) => {
+		try {
+			return JSON.parse(candidate);
+		} catch {
+			return;
+		}
+	};
+	let data = tryParse(raw);
+	if (data === void 0) {
+		const objectStart = raw.indexOf("{");
+		const objectEnd = raw.lastIndexOf("}");
+		if (objectStart >= 0 && objectEnd > objectStart) data = tryParse(raw.slice(objectStart, objectEnd + 1));
+	}
+	if (data === void 0) {
+		const arrayStart = raw.indexOf("[");
+		const arrayEnd = raw.lastIndexOf("]");
+		if (arrayStart >= 0 && arrayEnd > arrayStart) data = tryParse(raw.slice(arrayStart, arrayEnd + 1));
+	}
+	if (Array.isArray(data)) return {
+		issues: mapIssues(data),
+		summary: ""
+	};
+	if (data && typeof data === "object") return {
+		issues: mapIssues(data.issues),
+		summary: String(data.summary || data.overview || "").trim()
+	};
+	return {
+		issues: [],
+		summary: ""
+	};
+}
+/** 模型目录：优先宿主 LLM（与主聊天相同），否则回退太极网关 /v1/models。 */
+async function listAiCatalog({ llm, agentDefaultModel, env = process.env, fetchImpl = fetch, listModels = listChatModels } = {}) {
+	const host = await buildHostModelCatalog(llm, agentDefaultModel);
+	if (host?.groups?.length) return host;
+	const models = await listModels(env, fetchImpl);
+	const group = {
+		id: "taichi",
+		name: "TaiChi",
+		models: models.map((id) => ({
+			id,
+			name: id
+		}))
+	};
+	const current = readDefaultSelection(agentDefaultModel);
+	const fallback = models[0] ? {
+		provider: "taichi",
+		model: models[0]
+	} : null;
+	const selection = current && models.includes(current.model) ? {
+		provider: current.provider || "taichi",
+		model: current.model,
+		...current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}
+	} : fallback;
+	return {
+		groups: orderModelProviders(group.models.length ? [group] : []),
+		failures: [],
+		selection,
+		default: selection,
+		source: "gateway"
+	};
+}
+async function selectAiModel({ agentDefaultModel, selection, catalog } = {}) {
+	const next = normalizeSelection(selection);
+	if (!next) throw new Error("请先选择对话模型");
+	if (catalog?.groups?.length && !selectionInCatalog(next, catalog.groups)) throw new Error("所选模型当前不可用");
+	return (await saveDefaultSelection(agentDefaultModel, next)).selection;
+}
+async function runAiAction(_dataRoot, { action, prompt, provider, model: requestedModel, reasoningEffort, selection, llm, agentDefaultModel, catalog, env = process.env, fetchImpl = fetch, listModels = listChatModels, signal } = {}) {
+	if (!ACTIONS.has(action)) throw new Error("未知的 AI 操作");
+	const textPrompt = String(prompt ?? "").trim();
+	if (!textPrompt) throw new Error("没有可发送的内容");
+	const resolvedCatalog = catalog ?? await listAiCatalog({
+		llm,
+		agentDefaultModel,
+		env,
+		fetchImpl,
+		listModels
+	});
+	const chosen = resolveSelection({
+		provider,
+		model: requestedModel,
+		reasoningEffort,
+		selection,
+		catalog: resolvedCatalog,
+		agentDefaultModel
+	});
+	if (!chosen) throw new Error("请先在对话面板里选择一个模型");
+	const system = action === "analyze" ? "你是公文审核专家。只输出要求的 JSON，不要解释文字。" : void 0;
+	let raw;
+	if (llm?.stream) raw = await completeWithHostLlm({
+		llm,
+		selection: chosen,
+		prompt: textPrompt,
+		...system ? { system } : {},
+		signal
+	});
+	else {
+		const models = (resolvedCatalog.groups ?? []).flatMap((group) => (group.models ?? []).map((item) => item.id));
+		raw = await chatComplete({
+			env,
+			model: models.includes(chosen.model) ? chosen.model : models[0] ?? "",
+			prompt: textPrompt,
+			...system ? { system } : {},
+			fetchImpl,
+			signal
+		});
+	}
+	const text = MARKDOWN_ACTIONS.has(action) ? extractMarkdown(raw) : raw.trim();
+	if (!text) throw new Error("模型没有返回可用内容");
+	const result = {
+		text,
+		model: chosen.model,
+		provider: chosen.provider,
+		selection: chosen
+	};
+	if (action === "analyze") {
+		const parsed = parseAiAnalysis(text);
+		result.issues = parsed.issues;
+		if (parsed.summary) result.summary = parsed.summary;
+	}
+	return result;
 }
 // dsh/semantic.js
 /** 要素语义校验（GB/T 9704-2012）：文号、成文日期、发文机关署名 */
@@ -599,6 +1271,73 @@ function semanticIssue(ruleId, name, severity, standardRef, paragraphIndex, orig
 		paragraphIndex,
 		selected: true
 	};
+}
+// dsh/standard-refs.js
+/** GB/T 9704-2012 条款映射。规则显式 standard_ref 优先。 */
+const REFS = {
+	"CHK-C001": "7.1",
+	"CHK-C002": "7.1",
+	"CHK-C003": "7.1",
+	"CHK-C004": "7.3.3",
+	"CHK-C005": "7.3.3",
+	"CHK-C006": "7.3.3",
+	"CHK-C007": "7.3.2",
+	"CHK-C008": "7.3.2",
+	"CHK-C009": "7.3.3",
+	"CHK-C010": "7.3.3",
+	"CHK-C011": "7.1",
+	"CHK-C012": "7.3.3",
+	"CHK-C013": "7.3.3",
+	"CHK-C014": "7.3.3",
+	"CHK-C015": "7.3.3",
+	"CHK-C016": "7.3.5",
+	"CHK-C017": "7.3.6",
+	"CHK-C018": "7.1",
+	"CHK-C019": "7.3.3",
+	"CHK-C020": "7.3.3",
+	"CHK-C021": "7.3.2",
+	"CHK-C022": "7.3.3",
+	"CHK-C023": "7.4",
+	"CHK-C024": "7.4",
+	"CHK-C025": "7.3.2",
+	"CHK-C026": "7.3.3",
+	"CHK-C027": "7.3.4",
+	"CHK-C028": "7.4.2",
+	"CHK-C029": "7.4",
+	"CHK-C030": "7.3.3",
+	"CHK-C032": "7.3.3",
+	"CHK-C033": "7.3.2",
+	"CHK-C035": "7.3.3",
+	"CHK-C036": "7.3.3",
+	"CHK-C037": "7.3.3",
+	"CHK-C038": "7.3.3",
+	"CHK-C039": "7.3.5",
+	"CHK-C040": "7.3.6",
+	"CHK-C041": "7.3.3",
+	"CHK-C042": "7.1",
+	"CHK-S001": "7.2.2",
+	"CHK-S002": "7.3.6",
+	"CHK-S003": "7.3.6",
+	"CHK-S004": "7.3.5",
+	"CHK-N001": "7.3.3",
+	"CHK-R001": "7.3.3",
+	"CHK-R003": "7.3.3",
+	"CHK-RPT001": "7.3.3",
+	"CHK-RP002": "7.3.3",
+	"CHK-L001": "7.3.3",
+	"CHK-L002": "7.3.3",
+	"CHK-A001": "7.3.2",
+	"CHK-CM001": "7.3.2",
+	"CHK-D001": "7.3.2",
+	"CHK-NP001": "7.3.2",
+	"CHK-TS001": "文种格式",
+	"CHK-TS002": "文种格式",
+	"CHK-TP001": "文种格式"
+};
+function resolveStandardRef(ruleId, explicit = "") {
+	const given = String(explicit ?? "").trim();
+	if (given) return given;
+	return REFS[String(ruleId ?? "")] || "";
 }
 // dsh/types.js
 /** 22 种公文文种元数据 */
@@ -766,139 +1505,220 @@ function listTypes() {
 		enabled: true
 	}));
 }
-// dsh/rules.js
-function detectType(filename) {
-	const name = String(filename ?? "");
-	return TYPE_ALIASES.find(([word]) => name.includes(word))?.[1] ?? "notice";
+// dsh/layout-config.js
+/** 编排配置 → 预览/导出模型（浏览器与 Node 共用，无 Node 专有依赖）。 */
+const CHROME_ROLES = [
+	"header_org",
+	"header_number",
+	"header_signer",
+	"red_line",
+	"footer_line",
+	"cc",
+	"footer_info"
+];
+function chineseToday$1() {
+	const now = /* @__PURE__ */ new Date();
+	return `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日`;
 }
-function parseRules(text) {
-	const rules = parse(String(text ?? ""), { uniqueKeys: true });
-	if (rules == null) return {};
-	if (typeof rules !== "object" || Array.isArray(rules)) throw new Error("规则文件根节点必须为对象");
-	return rules;
-}
-function mergeRules(common, specific) {
+function standardPage$2() {
 	return {
-		...common,
-		...specific,
-		common: deepMerge(common.common ?? {}, specific.common ?? {}),
-		structure: specific.structure?.length ? specific.structure : common.structure ?? [],
-		check_rules: [...common.check_rules ?? [], ...specific.check_rules ?? []],
-		fix_rules: [...common.fix_rules ?? [], ...specific.fix_rules ?? []]
+		widthMm: 210,
+		heightMm: 297,
+		top: 37,
+		bottom: 35,
+		left: 28,
+		right: 26
 	};
 }
-function deepMerge(base, extra) {
-	const out = { ...base };
-	for (const [key, value] of Object.entries(extra)) if (value && typeof value === "object" && !Array.isArray(value) && base[key] && typeof base[key] === "object") out[key] = {
-		...base[key],
-		...value
+function textNonEmpty(paragraph) {
+	return !!(paragraph?.text && String(paragraph.text).trim());
+}
+function applyFirstSentenceBold(paragraph) {
+	const text = String(paragraph.text || "");
+	const cut = text.search(/[。！？；]/);
+	if (cut < 0) return {
+		...paragraph,
+		bold: true,
+		runs: void 0
 	};
-	else out[key] = value;
-	return out;
+	return {
+		...paragraph,
+		bold: false,
+		runs: [{
+			text: text.slice(0, cut + 1),
+			bold: true
+		}, {
+			text: text.slice(cut + 1),
+			bold: false
+		}]
+	};
 }
-function checkModel(model, rules) {
-	const expected = rules.common ?? {};
-	const issues = [];
-	const page = model.page ?? {};
-	const margin = expected.page ?? {};
-	if (page.widthMm !== expected.page?.width_mm || page.heightMm !== expected.page?.height_mm) issues.push(issue("page-size", "P0", "页面尺寸", "page.size", pageLabel(page), "改为 A4", "公文用 A4", "7.1"));
-	if ([
-		page.top,
-		page.bottom,
-		page.left,
-		page.right
-	].some((value, index) => value !== [
-		margin.margin_top_mm,
-		margin.margin_bottom_mm,
-		margin.margin_left_mm,
-		margin.margin_right_mm
-	][index])) issues.push(issue("page-margin", "P1", "页边距", "page.margin", pageMarginLabel(page), "按标准页边距修复", "页边距按 GB/T 9704", "7.1"));
-	for (const paragraph of model.paragraphs ?? []) {
-		const role = paragraph.role;
-		if (role === "title") {
-			if (paragraph.font !== expected.title?.font) issues.push(issue("title-font", "P0", "标题字体", "title.font", paragraph.text, `改为${expected.title?.font}`, "标题使用方正小标宋简体", "7.3.2", paragraph));
-			if (paragraph.align !== expected.title?.align) issues.push(issue("title-align", "P1", "标题对齐", "title.align", paragraph.text, "改为居中", "标题居中", "7.3.2", paragraph));
-			if (expected.title?.size_pt && paragraph.size !== expected.title.size_pt) issues.push(issue("title-size", "P1", "标题字号", "title.size", paragraph.text, `改为${expected.title.size_pt}磅`, "标题字号不符", "7.3.2", paragraph));
-		}
-		if (role === "body") {
-			if (paragraph.font !== expected.body?.font) issues.push(issue("body-font", "P0", "正文字体", "body.font", paragraph.text, `改为${expected.body?.font}`, "正文使用仿宋", "7.3.3", paragraph));
-			if (paragraph.size !== expected.body?.size_pt) issues.push(issue("body-size", "P0", "正文字号", "body.size", paragraph.text, "改为三号", "正文使用三号字", "7.3.3", paragraph));
-		}
-		if (role.startsWith("heading")) {
-			const heading = expected[role] ?? expected.heading ?? {};
-			if (heading.font && paragraph.font !== heading.font) issues.push(issue(`${role}-font`, "P2", "层次标题字体", `${role}.font`, paragraph.text, `改为${heading.font}`, "层次标题字体不符", "7.3.3", paragraph));
-			if (heading.size_pt && paragraph.size !== heading.size_pt) issues.push(issue(`${role}-size`, "P2", "层次标题字号", `${role}.size`, paragraph.text, `改为${heading.size_pt}磅`, "层次标题字号不符", "7.3.3", paragraph));
-			continue;
-		}
-		if (role === "heading" && expected.heading?.font && paragraph.font !== expected.heading.font) issues.push(issue("heading-font", "P2", "层次标题字体", "heading.font", paragraph.text, `改为${expected.heading.font}`, "层次标题字体不符", "7.3.3", paragraph));
-		for (const field of [
-			"font",
-			"size_pt",
-			"align"
-		]) {
-			const configured = expected[role]?.[field];
-			const actual = field === "size_pt" ? paragraph.size : paragraph[field];
-			if (configured != null && actual !== configured) issues.push(issue(`${role}-${field === "size_pt" ? "size" : field}`, field === "font" ? "P0" : "P1", `${roleName(role)}${field === "font" ? "字体" : field === "size_pt" ? "字号" : "对齐"}`, `${role}.${field}`, paragraph.text, `改为${configured}`, `${roleName(role)}格式不符`, "7.3.3", paragraph));
-		}
-	}
-	const roles = new Set((model.paragraphs ?? []).map((item) => item.role));
-	for (const role of rules.structure ?? []) if (!roles.has(role)) issues.push(issue(`missing-${role}`, "P1", "结构", `structure.${role}`, `缺少${roleName(role)}`, `补充${roleName(role)}`, `文种应包含${roleName(role)}`, "7.3"));
-	for (const rule of rules.check_rules ?? []) {
-		if (!rule?.id || issues.some((item) => item.id === rule.id || item.rule_id === rule.id)) continue;
-		if (rule.field === "ending.check") {
-			const text = [...model.paragraphs ?? []].reverse().find((item) => item.role === "body")?.text ?? "";
-			if (text && !/特此通知|特此报告|请批复|此复|为荷/.test(text)) issues.push(issue(rule.id, rule.severity || "P2", rule.name || rule.id, rule.field, text.slice(0, 40), rule.expected || "补充规范结语", rule.message || "结语不规范", rule.standard_ref || ""));
-		}
-	}
-	issues.push(...checkSemantic(model));
-	return issues;
+/** 把标题/正文/层级与特殊项写回段落字段，供预览与 docx 共用。 */
+function applyTypography(paragraphs, layout = {}) {
+	const special = layout.special || {};
+	let firstBodySeen = false;
+	return (paragraphs || []).map((item) => {
+		if (item?.tableIndex != null) return item;
+		let next = { ...item };
+		if (item.role === "title" && layout.title) {
+			if (layout.title.fontFamily) next.font = layout.title.fontFamily;
+			if (layout.title.fontSize != null) next.size = layout.title.fontSize;
+			if (layout.title.align) next.align = layout.title.align;
+			if (layout.title.bold) next.bold = true;
+		} else if (item.role === "body" && layout.body) {
+			if (layout.body.fontFamily) next.font = layout.body.fontFamily;
+			if (layout.body.fontSize != null) next.size = layout.body.fontSize;
+			if (layout.body.lineSpacing != null) {
+				next.line = layout.body.lineSpacing;
+				next.lineSpacing = layout.body.lineSpacing;
+			}
+			if (layout.body.firstLineIndent != null) next.firstLineIndent = layout.body.firstLineIndent;
+			if (layout.body.align) next.align = layout.body.align;
+			if (!firstBodySeen && textNonEmpty(item)) {
+				firstBodySeen = true;
+				if (special.firstParaBold) next = applyFirstSentenceBold(next);
+			}
+		} else if (item.role === "heading1" && layout.heading1) {
+			if (layout.heading1.fontFamily) next.font = layout.heading1.fontFamily;
+			if (layout.heading1.fontSize != null) next.size = layout.heading1.fontSize;
+			if (layout.heading1.bold) next.bold = true;
+			next.firstLineIndent = layout.heading1.indent != null ? layout.heading1.indent : 2;
+		} else if (item.role === "heading2" && layout.heading2) {
+			if (layout.heading2.fontFamily) next.font = layout.heading2.fontFamily;
+			if (layout.heading2.fontSize != null) next.size = layout.heading2.fontSize;
+			if (layout.heading2.bold) next.bold = true;
+			next.firstLineIndent = layout.heading2.indent != null ? layout.heading2.indent : 2;
+		} else if (item.role === "heading3") {
+			if (layout.heading3?.fontFamily) next.font = layout.heading3.fontFamily;
+			if (layout.heading3?.fontSize != null) next.size = layout.heading3.fontSize;
+			if (special.heading3Bold != null) next.bold = !!special.heading3Bold;
+			else if (layout.heading3?.bold != null) next.bold = !!layout.heading3.bold;
+			next.firstLineIndent = layout.heading3?.indent != null ? layout.heading3.indent : 2;
+		} else if (item.role === "heading4") next.firstLineIndent = 2;
+		return next;
+	});
 }
-function applyFixes(model, rules, selected = null) {
-	const allow = selected ? new Set(selected) : null;
-	const next = structuredClone(model);
+/** 用编排配置同步/开关版头版记，并写回页边距与段落样式。 */
+function applyLayoutConfig(model, layout = {}) {
+	const next = structuredClone(model || {
+		paragraphs: [],
+		tables: [],
+		page: standardPage$2()
+	});
+	let paragraphs = [...next.paragraphs ?? []];
+	const header = layout.header || {};
+	const footer = layout.footerNote || {};
+	const margins = layout.margins || {};
+	paragraphs = paragraphs.filter((item) => !CHROME_ROLES.includes(item.role));
+	if (header.enabled !== false) {
+		const head = [];
+		const org = String(header.orgName ?? "").trim();
+		if (org) head.push({
+			role: "header_org",
+			text: org,
+			font: "方正小标宋简体",
+			size: 30,
+			align: "center",
+			color: "#E00000"
+		});
+		const number = String(header.docNumber ?? "").trim();
+		const signer = String(header.signer ?? "").trim();
+		if (number || signer) head.push({
+			role: "header_number",
+			text: number,
+			font: "仿宋_GB2312",
+			size: 16,
+			align: signer ? "both" : "center",
+			signer
+		});
+		if (head.length) head.push({
+			role: "red_line",
+			text: "",
+			font: "仿宋_GB2312",
+			size: 16,
+			align: "center"
+		});
+		paragraphs = [...head, ...paragraphs];
+	}
+	if (footer.enabled !== false) {
+		const tail = [{
+			role: "footer_line",
+			text: "",
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "center"
+		}];
+		const cc = String(footer.cc ?? "").trim();
+		if (cc) tail.push({
+			role: "cc",
+			text: cc.startsWith("抄送") ? cc : `抄送：${cc}`,
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "left"
+		});
+		const printer = String(footer.printer ?? "").trim();
+		const printDate = String(footer.printDate || chineseToday$1()).trim();
+		if (printer || printDate) tail.push({
+			role: "footer_info",
+			text: `${printer}${printer && printDate ? "　" : ""}${printDate}印发`,
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "right"
+		});
+		paragraphs = [...paragraphs, ...tail];
+	}
+	paragraphs = applyTypography(paragraphs, layout);
+	next.paragraphs = paragraphs;
+	next.page = {
+		...next.page || standardPage$2(),
+		top: margins.top != null ? Math.round(Number(margins.top) * 10) : next.page?.top ?? 37,
+		bottom: margins.bottom != null ? Math.round(Number(margins.bottom) * 10) : next.page?.bottom ?? 35,
+		left: margins.left != null ? Math.round(Number(margins.left) * 10) : next.page?.left ?? 28,
+		right: margins.right != null ? Math.round(Number(margins.right) * 10) : next.page?.right ?? 26,
+		pageNumber: layout.pageNumber?.show === false ? void 0 : {
+			start: 1,
+			position: layout.pageNumber?.position || "center",
+			font: layout.pageNumber?.font || "宋体"
+		}
+	};
 	next.meta = {
 		...next.meta ?? {},
-		type: next.type || next.meta?.type
+		chrome: true,
+		layout: {
+			pageNumber: layout.pageNumber,
+			special: layout.special,
+			stamp: layout.special?.stamp ? {
+				image: layout.special.stampImage || "",
+				page: layout.special.stampPage || 0
+			} : void 0
+		}
 	};
-	const page = rules.common?.page ?? {};
-	const actions = new Set((rules.fix_rules ?? []).map((item) => item.action));
-	if (actions.has("page") && (!allow || allow.has("page-size") || allow.has("page-margin"))) next.page = {
-		widthMm: page.width_mm,
-		heightMm: page.height_mm,
-		top: page.margin_top_mm,
-		bottom: page.margin_bottom_mm,
-		left: page.margin_left_mm,
-		right: page.margin_right_mm
-	};
-	for (const paragraph of next.paragraphs ?? []) {
-		if (paragraph.role === "title" && actions.has("title") && (!allow || allow.has("title-font") || allow.has("title-align") || allow.has("title-size"))) {
-			paragraph.font = rules.common?.title?.font;
-			paragraph.size = rules.common?.title?.size_pt;
-			paragraph.align = rules.common?.title?.align;
-		}
-		if (paragraph.role === "body" && actions.has("body") && (!allow || allow.has("body-font") || allow.has("body-size"))) {
-			paragraph.font = rules.common?.body?.font;
-			paragraph.size = rules.common?.body?.size_pt;
-			paragraph.line = rules.common?.body?.line_pt;
-			paragraph.firstLineIndent = rules.common?.body?.first_indent_chars;
-		}
-		const role = paragraph.role ?? "";
-		if (role.startsWith("heading") && actions.has(role) && (!allow || allow.has(`${role}-font`) || allow.has(`${role}-size`))) {
-			const heading = rules.common?.[role] ?? rules.common?.heading ?? {};
-			paragraph.font = heading.font || paragraph.font;
-			paragraph.size = heading.size_pt || paragraph.size;
-		}
-	}
 	return next;
 }
+// dsh/markdown-parse.js
+/** Markdown → 预览模型（浏览器与 Node 共用，无 Node / yaml 依赖）。 */
+const MD_HR_RE = /^[-*_]{3,}$/;
+const MD_CODE_FENCE_RE = /^`{3,}/;
+const MD_LINK_RE = /\[([^\]]+)\]\([^)]+\)/g;
+const MD_HTML_BR_RE = /<br\s*\/?>/gi;
 function parseMarkdown(markdown, type = "notice") {
 	const lines = String(markdown ?? "").replace(/\r\n/g, "\n").split("\n");
 	const paragraphs = [];
 	const tables = [];
 	let index = 0;
+	let inCode = false;
 	while (index < lines.length) {
 		const text = lines[index].trim();
-		if (!text) {
+		if (MD_CODE_FENCE_RE.test(text)) {
+			inCode = !inCode;
+			index += 1;
+			continue;
+		}
+		if (inCode) {
+			index += 1;
+			continue;
+		}
+		if (!text || MD_HR_RE.test(text)) {
 			index += 1;
 			continue;
 		}
@@ -906,14 +1726,14 @@ function parseMarkdown(markdown, type = "notice") {
 			const headers = splitRow(text);
 			index += 2;
 			const rows = [];
-			while (index < lines.length && lines[index].includes("|")) rows.push(splitRow(lines[index++].trim()));
+			while (index < lines.length && lines[index].includes("|")) rows.push(splitRow(lines[index++].trim()).map((cell) => stripMd(cell)));
 			tables.push({
-				headers,
+				headers: headers.map((cell) => stripMd(cell)),
 				rows
 			});
 			paragraphs.push({
 				role: "body",
-				text: `[表格 ${headers.join(" / ")}]`,
+				text: `[表格 ${headers.map((cell) => stripMd(cell)).join(" / ")}]`,
 				font: "仿宋_GB2312",
 				size: 16,
 				align: "left",
@@ -924,43 +1744,70 @@ function parseMarkdown(markdown, type = "notice") {
 		const heading = text.match(/^(#{1,6})\s+(.*)$/);
 		if (heading) {
 			const level = heading[1].length;
-			paragraphs.push(level === 1 ? {
-				role: "title",
-				text: stripMd(heading[2]),
-				font: "方正小标宋简体",
-				size: 22,
-				align: "center"
-			} : {
-				role: `heading${Math.min(level - 1, 4)}`,
-				headingLevel: Math.min(level - 1, 4),
-				text: stripMd(heading[2]),
-				font: level === 2 ? "黑体" : "楷体_GB2312",
-				size: 16,
-				align: "left"
-			});
+			const inline = takeInline(heading[2]);
+			if (level === 1) {
+				paragraphs.push({
+					role: "title",
+					text: inline.text,
+					font: "方正小标宋简体",
+					size: 22,
+					align: "center",
+					runs: inline.runs
+				});
+				paragraphs.push({
+					role: "body",
+					text: "",
+					font: "仿宋_GB2312",
+					size: 16,
+					align: "justify",
+					line: 28.95
+				});
+			} else {
+				const headingLevel = Math.min(level - 1, 4);
+				const font = headingLevel === 1 ? "黑体" : headingLevel === 2 ? "楷体_GB2312" : "仿宋_GB2312";
+				paragraphs.push({
+					role: `heading${headingLevel}`,
+					headingLevel,
+					text: inline.text,
+					font,
+					size: 16,
+					align: "left",
+					runs: inline.runs,
+					...headingLevel === 3 ? { bold: true } : {}
+				});
+			}
 			index += 1;
 			continue;
 		}
 		const list = text.match(/^[-*+]\s+(.*)$/);
 		if (list) {
+			const inline = takeInline(list[1]);
 			paragraphs.push({
 				role: "body",
-				text: list[2],
+				text: inline.text,
 				font: "仿宋_GB2312",
 				size: 16,
 				align: "justify",
-				line: 28,
-				firstLineIndent: 2
+				line: 28.95,
+				firstLineIndent: 2,
+				leftIndent: 2,
+				runs: inline.runs,
+				...inline.bold ? { bold: true } : {}
 			});
 			index += 1;
 			continue;
 		}
-		paragraphs.push(roleFromText(stripMd(text), null));
+		const inline = takeInline(text);
+		const para = roleFromText(inline.text, "left", inline.bold);
+		para.runs = inline.runs;
+		paragraphs.push(para);
 		index += 1;
 	}
+	splitInlineTitles(paragraphs);
+	promoteTrailingSignatures(paragraphs);
 	return {
 		type,
-		page: standardPage(),
+		page: standardPage$1(),
 		paragraphs,
 		tables,
 		meta: {
@@ -969,64 +1816,91 @@ function parseMarkdown(markdown, type = "notice") {
 		}
 	};
 }
-function sampleModel(type, name) {
-	const title = name || "示例公文";
-	return {
-		type,
-		page: standardPage(),
-		paragraphs: [
-			{
-				role: "title",
-				text: title,
-				font: "方正小标宋简体",
-				size: 22,
-				align: "center"
-			},
-			{
-				role: "recipient",
-				text: "各有关单位：",
-				font: "仿宋",
-				size: 16,
-				align: "left"
-			},
-			{
-				role: "body",
-				text: "　　现将有关事项通知如下。",
-				font: "仿宋",
-				size: 16,
-				align: "justify",
-				line: 28,
-				firstLineIndent: 2
-			},
-			{
-				role: "body",
-				text: "　　特此通知。",
-				font: "仿宋",
-				size: 16,
-				align: "justify",
-				line: 28,
-				firstLineIndent: 2
-			},
-			{
-				role: "signature",
-				text: "发文机关名称",
-				font: "仿宋",
-				size: 16,
-				align: "right"
-			},
-			{
-				role: "date",
-				text: "2026年11月25日",
-				font: "仿宋",
-				size: 16,
-				align: "right"
-			}
-		],
-		tables: [],
-		meta: {
-			type,
-			layoutProfile: "formal"
+/** 日期前的短行提升为署名，避免全文 align=null 误伤短正文。 */
+function promoteTrailingSignatures(paragraphs) {
+	for (let i = 0; i < paragraphs.length; i++) {
+		if (paragraphs[i].role !== "date") continue;
+		const prev = paragraphs[i - 1];
+		if (!prev || prev.role !== "body" || prev.tableIndex != null) continue;
+		const text = String(prev.text ?? "").trim();
+		if (!text || text.length > 40 || /[。！？]$/.test(text)) continue;
+		paragraphs[i - 1] = {
+			role: "signature",
+			text,
+			font: "仿宋_GB2312",
+			size: 16,
+			align: "right"
+		};
+	}
+}
+function splitInlineTitles(paragraphs) {
+	for (let i = 0; i < paragraphs.length; i++) {
+		const para = paragraphs[i];
+		if (para.role !== "title") continue;
+		const match = String(para.text || "").match(/^(.{2,60}[。；])\s*(.{4,})$/);
+		if (!match) continue;
+		para.text = match[1].replace(/[。；]$/, "");
+		para.runs = [{
+			text: para.text,
+			bold: false
+		}];
+		paragraphs.splice(i + 1, 0, {
+			role: "body",
+			text: match[2],
+			font: "仿宋_GB2312",
+			size: 16,
+			align: "justify",
+			line: 28.95,
+			firstLineIndent: 2,
+			runs: [{
+				text: match[2],
+				bold: false
+			}]
+		});
+		break;
+	}
+}
+function takeInline(text) {
+	let raw = String(text ?? "").replace(MD_HTML_BR_RE, "").replace(MD_LINK_RE, "$1");
+	const runs = [];
+	const pattern = /(\*\*[^*]+\*\*|__[^_]+__)/g;
+	let last = 0;
+	let match;
+	let anyBold = false;
+	while (match = pattern.exec(raw)) {
+		if (match.index > last) {
+			const chunk = stripMd(raw.slice(last, match.index));
+			if (chunk) runs.push({
+				text: chunk,
+				bold: false
+			});
 		}
+		const inner = stripMd(match[0].replace(/^\*\*|\*\*$/g, "").replace(/^__|__$/g, ""));
+		if (inner) {
+			runs.push({
+				text: inner,
+				bold: true
+			});
+			anyBold = true;
+		}
+		last = match.index + match[0].length;
+	}
+	if (last < raw.length) {
+		const chunk = stripMd(raw.slice(last));
+		if (chunk) runs.push({
+			text: chunk,
+			bold: false
+		});
+	}
+	const plain = stripMd(raw);
+	if (!runs.length && plain) runs.push({
+		text: plain,
+		bold: false
+	});
+	return {
+		text: plain,
+		bold: anyBold && runs.length === 1,
+		runs
 	};
 }
 function splitRow(line) {
@@ -1035,7 +1909,7 @@ function splitRow(line) {
 function stripMd(text) {
 	return String(text).replace(/\*\*(.*?)\*\*/g, "$1").replace(/\*(.*?)\*/g, "$1").replace(/`([^`]+)`/g, "$1");
 }
-function roleFromText(text, align = "left") {
+function roleFromText(text, align = "left", bold = false) {
 	const value = String(text ?? "").trim();
 	const role = inferRole(value, align).role;
 	const heading = /^heading([1-4])$/.exec(role);
@@ -1047,7 +1921,8 @@ function roleFromText(text, align = "left") {
 			text: value,
 			font: level === 1 ? "黑体" : level === 2 ? "楷体_GB2312" : "仿宋_GB2312",
 			size: 16,
-			align: "left"
+			align: "left",
+			...level === 3 || bold ? { bold: true } : {}
 		};
 	}
 	const styled = {
@@ -1075,7 +1950,8 @@ function roleFromText(text, align = "left") {
 	if (styled) return {
 		role,
 		text: value,
-		...styled
+		...styled,
+		...bold ? { bold: true } : {}
 	};
 	if (role === "body") return {
 		role,
@@ -1084,15 +1960,729 @@ function roleFromText(text, align = "left") {
 		size: 16,
 		align: "justify",
 		line: 28,
-		firstLineIndent: 2
+		firstLineIndent: 2,
+		...bold ? { bold: true } : {}
 	};
 	return {
 		role,
 		text: value,
 		font: "仿宋_GB2312",
 		size: 16,
-		align: "left"
+		align: "left",
+		...bold ? { bold: true } : {}
 	};
+}
+function standardPage$1() {
+	return {
+		widthMm: 210,
+		heightMm: 297,
+		top: 37,
+		bottom: 35,
+		left: 28,
+		right: 26
+	};
+}
+// dsh/rules.js
+const CHECK_ALIAS = {
+	"page-size": [
+		"CHK-C018",
+		"CHK-C042",
+		"CHK-C001",
+		"CHK-C011",
+		"CHK-C002",
+		"CHK-C003"
+	],
+	"page-margin": [
+		"CHK-C001",
+		"CHK-C011",
+		"CHK-C002",
+		"CHK-C003"
+	],
+	"body-font": ["CHK-C004"],
+	"body-size": ["CHK-C005"],
+	"title-font": ["CHK-C007"],
+	"title-align": ["CHK-C021"],
+	"title-size": ["CHK-C008"],
+	"heading1-font": ["CHK-C009"],
+	"heading2-font": ["CHK-C010"],
+	"heading1-size": ["CHK-C014"],
+	"heading2-size": ["CHK-C015"],
+	"heading3-font": ["CHK-C019"],
+	"heading4-font": ["CHK-C041"],
+	"heading4": ["CHK-C041"],
+	"CHK-Q001": ["CHK-R001"],
+	"CHK-R001": ["CHK-RPT001"],
+	"CHK-Y001": ["CHK-RP002"],
+	"CHK-L001": ["CHK-L002"]
+};
+const MARGIN_IDS = /* @__PURE__ */ new Set([
+	"CHK-C001",
+	"CHK-C002",
+	"CHK-C003",
+	"CHK-C011"
+]);
+const PAGE_SIZE_IDS = /* @__PURE__ */ new Set(["CHK-C018", "CHK-C042"]);
+function detectType(filename) {
+	const name = String(filename ?? "");
+	return TYPE_ALIASES.find(([word]) => name.includes(word))?.[1] ?? "notice";
+}
+function parseRules(text) {
+	const rules = parse(String(text ?? ""), { uniqueKeys: true });
+	if (rules == null) return {};
+	if (typeof rules !== "object" || Array.isArray(rules)) throw new Error("规则文件根节点必须为对象");
+	return rules;
+}
+function mergeRules(common, specific) {
+	return {
+		...common,
+		...specific,
+		common: deepMerge(common.common ?? {}, specific.common ?? {}),
+		layout: deepMerge(common.layout ?? {}, specific.layout ?? {}),
+		structure: specific.structure?.length ? specific.structure : common.structure ?? [],
+		check_rules: dedupeByField([...common.check_rules ?? [], ...specific.check_rules ?? []]),
+		fix_rules: [...common.fix_rules ?? [], ...specific.fix_rules ?? []]
+	};
+}
+function dedupeByField(rules) {
+	const byField = /* @__PURE__ */ new Map();
+	const rest = [];
+	for (const rule of rules) {
+		const field = rule?.field;
+		if (!field) {
+			rest.push(rule);
+			continue;
+		}
+		byField.set(field, rule);
+	}
+	return [...byField.values(), ...rest];
+}
+function collapseBlankParagraphs(paragraphs) {
+	const next = [];
+	let index = 0;
+	while (index < paragraphs.length) {
+		if (String(paragraphs[index].text ?? "").trim()) {
+			next.push(paragraphs[index]);
+			index += 1;
+			continue;
+		}
+		let end = index;
+		while (end < paragraphs.length && !String(paragraphs[end].text ?? "").trim()) end += 1;
+		if (end - index > 1) next.push(paragraphs[index]);
+		index = end;
+	}
+	return next;
+}
+const PUNCT_MAP = {
+	",": "，",
+	":": "：",
+	";": "；",
+	"?": "？",
+	"!": "！",
+	"(": "（",
+	")": "）",
+	"[": "【",
+	"]": "】"
+};
+function normalizePunctuation(text) {
+	let result = "";
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index];
+		const mapped = PUNCT_MAP[char];
+		if (!mapped) {
+			result += char;
+			continue;
+		}
+		if ("()[]".includes(char)) {
+			result += mapped;
+			continue;
+		}
+		const prev = text[index - 1] ?? "";
+		const next = text[index + 1] ?? "";
+		const ascii = (value) => value !== "" && value.charCodeAt(0) < 128 && value.trim() !== "";
+		result += ascii(prev) && ascii(next) ? char : mapped;
+	}
+	return result.replace(/([\u4e00-\u9fff])\.(?=[^\d]|$)/g, "$1。").replace(/([，。；：！？）】])\s{2,}/g, "$1").replace(/\s+([，。；：！？])/g, "$1");
+}
+function normalizeHeadings(model) {
+	for (const paragraph of model.paragraphs ?? []) {
+		const text = String(paragraph.text ?? "").trim();
+		if (!text) continue;
+		let next = text;
+		if (paragraph.role === "heading1") {
+			const match = text.match(/^(\d+)[、，](.+)/);
+			const cn = match ? arabicToChinese(Number(match[1])) : "";
+			if (cn) next = `${cn}、${match[2]}`;
+		} else if (paragraph.role === "heading2") {
+			const match = text.match(/^\(([一二三四五六七八九十]+)\)(.*)/);
+			if (match) next = `（${match[1]}）${match[2]}`;
+		} else if (paragraph.role === "heading3") {
+			const match = text.match(/^(\d+)[．。](.+)/);
+			if (match) next = `${match[1]}.${match[2]}`;
+		} else if (paragraph.role === "heading4") {
+			const match = text.match(/^\((\d+)\)(.*)/);
+			if (match) next = `（${match[1]}）${match[2]}`;
+		}
+		if (next !== text) paragraph.text = next;
+	}
+}
+function arabicToChinese(number) {
+	if (number < 1 || number > 99) return "";
+	const digits = "零一二三四五六七八九十";
+	if (number <= 10) return digits[number];
+	if (number < 20) return number % 10 ? `十${digits[number % 10]}` : "十";
+	const tens = Math.floor(number / 10);
+	const ones = number % 10;
+	return `${digits[tens]}十${ones ? digits[ones] : ""}`;
+}
+function stripMarkdownMarks(text) {
+	return text.replace(/^#{1,6}\s+/, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/<br\s*\/?>/gi, "");
+}
+function roleNameOf(target) {
+	return {
+		doc_title: "title",
+		heading_1: "heading1",
+		heading_2: "heading2",
+		heading_3: "heading3",
+		heading_4: "heading4"
+	}[target] || target;
+}
+function deepMerge(base, extra) {
+	const out = { ...base };
+	for (const [key, value] of Object.entries(extra)) if (value && typeof value === "object" && !Array.isArray(value) && base[key] && typeof base[key] === "object") out[key] = {
+		...base[key],
+		...value
+	};
+	else out[key] = value;
+	return out;
+}
+function checkModel(model, rules) {
+	const issues = [];
+	for (const rule of rules.check_rules ?? []) if (rule?.id) checkRule(model, rule, issues);
+	const roles = new Set((model.paragraphs ?? []).map((item) => item.role));
+	for (const role of rules.structure ?? []) if (!roles.has(role)) issues.push(issue(`missing-${role}`, "P1", "结构", `structure.${role}`, `缺少${roleName(role)}`, `补充${roleName(role)}`, `文种应包含${roleName(role)}`, "7.3"));
+	issues.push(...checkSemantic(model));
+	return issues;
+}
+function checkRule(model, rule, issues) {
+	const field = String(rule.field || "");
+	if (field === "ending.check") {
+		const text = [...model.paragraphs ?? []].reverse().find((item) => item.role === "body" && item.text)?.text ?? "";
+		const pattern = rule.pattern ? new RegExp(rule.pattern) : /特此通知|特此报告|请批复|此复|为荷|特此通报|特此通告|特此公告/;
+		if (text && !pattern.test(text)) issues.push(issue(rule.id, rule.severity || "P2", rule.name || rule.id, field, text.slice(0, 40), rule.expected || "补充规范结语", rule.message || "结语不规范", rule.standard_ref || ""));
+		return;
+	}
+	if (field === "salutation.check") {
+		const recipient = (model.paragraphs ?? []).find((item) => item.role === "recipient" && String(item.text || "").trim());
+		const text = String(recipient?.text ?? "").replace(/[：:]\s*$/, "").trim();
+		if (!text) return;
+		if (text.length < 3 || !ORG_SUFFIX_RE.test(text)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, text.slice(0, 40), rule.expected || "使用机关全称或规范化简称", rule.message || "称谓不规范", rule.standard_ref || ""));
+		return;
+	}
+	if (field === "header.recipient") {
+		const text = (model.paragraphs ?? []).filter((item) => item.role === "recipient").map((item) => item.text).join("、");
+		if (text.split(/[、，,；;]/).map((item) => item.replace(/[：:]\s*$/, "").trim()).filter(Boolean).length > 1) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, text.slice(0, 40), rule.expected || "主送一个上级机关", rule.message || "请示一般只写一个主送机关", rule.standard_ref || ""));
+		return;
+	}
+	const [scope, prop] = field.split(".");
+	if (!scope || !prop) return;
+	if (scope === "page") {
+		const page = model.page ?? {};
+		const actual = page[prop === "width" ? "widthMm" : prop === "height" ? "heightMm" : prop];
+		if (actual == null) return;
+		if (!sameValue(actual, rule.expected, prop)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, pageLabel(page), String(rule.expected), rule.message || "", rule.standard_ref || "", null, "document"));
+		return;
+	}
+	if (scope === "pageNumber") {
+		const pageNumber = model.page?.pageNumber;
+		if (!pageNumber) {
+			issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, "缺少页码", rule.expected || "补充页码", rule.message || "文档缺少页码", rule.standard_ref || "", null, "page-number"));
+			return;
+		}
+		const actual = pageNumber[prop];
+		if (actual == null) return;
+		if (!sameValue(actual, rule.expected, prop)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, String(actual), String(rule.expected), rule.message || "", rule.standard_ref || "", null, "page-number"));
+		return;
+	}
+	(model.paragraphs ?? []).forEach((paragraph, index) => {
+		if (paragraph.role !== scope) return;
+		if (prop === "bold") {
+			const actual = paragraph.bold === true;
+			const expected = rule.expected === true || rule.expected === "true";
+			if (actual !== expected) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, paragraph.text, expected ? "标题加粗" : "取消加粗", rule.message || "", rule.standard_ref || "", paragraph, `paragraph:${index}`));
+			return;
+		}
+		const actual = readProp(paragraph, prop);
+		if (actual == null || actual === "") return;
+		if (!sameValue(actual, rule.expected, prop)) issues.push(issue(rule.id, rule.severity || "P1", rule.name || rule.id, field, paragraph.text, `改为${rule.expected}`, rule.message || "", rule.standard_ref || "", paragraph, `paragraph:${index}`));
+	});
+}
+function readProp(paragraph, prop) {
+	if (prop === "font") return paragraph.font;
+	if (prop === "size") return paragraph.size;
+	if (prop === "align") return paragraph.align;
+	if (prop === "line") return paragraph.line;
+	if (prop === "indent") return paragraph.firstLineIndent;
+	if (prop === "bold") return paragraph.bold;
+}
+const ORG_SUFFIX_RE = /(委员会|人民政府|办公室|中心|集团|公司|局|厅|部|委|办|院|会|署|府|司|处|科)$/;
+function measure(value) {
+	const number = Number(String(value ?? "").replace(/pt|mm|em/gi, "").trim());
+	return Number.isFinite(number) ? number : NaN;
+}
+function sameValue(actual, expected, prop) {
+	if (prop === "font") return sameFont(actual, expected);
+	if (prop === "line") return Math.abs(measure(actual) - measure(expected)) <= 1;
+	if (prop === "bold") return Boolean(actual) === (expected === true || expected === "true");
+	if (prop === "size" || prop === "indent" || prop === "top" || prop === "bottom" || prop === "left" || prop === "right" || prop === "width" || prop === "height") return Math.abs(measure(actual) - measure(expected)) <= (prop === "size" ? .1 : .6);
+	return String(actual) === String(expected);
+}
+function sameFont(actual, expected) {
+	const norm = (value) => String(value ?? "").replace(/_GB2312/g, "").replace(/\s/g, "").toLowerCase();
+	return norm(actual) === norm(expected);
+}
+function applyFixes(model, rules, selected = null) {
+	const allow = expandSelection(selected);
+	const next = structuredClone(model);
+	next.meta = {
+		...next.meta ?? {},
+		type: next.type || next.meta?.type
+	};
+	const common = rules.common ?? {};
+	for (const fix of rules.fix_rules ?? []) {
+		if (!shouldApply(fix, allow)) continue;
+		applyOne(next, fix, common);
+	}
+	return next;
+}
+function expandSelection(selected) {
+	if (!selected) return null;
+	const allow = /* @__PURE__ */ new Set();
+	for (const id of selected) {
+		allow.add(id);
+		for (const mapped of CHECK_ALIAS[id] ?? []) allow.add(mapped);
+	}
+	return allow;
+}
+function shouldApply(fix, allow) {
+	if (!allow) return fix.action !== "heading4";
+	if (allow.has(fix.id)) return true;
+	if (fix.action === "set_page_margins") return [...MARGIN_IDS].some((id) => allow.has(id));
+	if (fix.action === "set_page_size") return [...PAGE_SIZE_IDS].some((id) => allow.has(id));
+	if (fix.action === "heading4") return allow.has("CHK-C041") || allow.has("heading4");
+	if (fix.action === "page") return allow.has("page-size") || allow.has("page-margin") || [...MARGIN_IDS, ...PAGE_SIZE_IDS].some((id) => allow.has(id));
+	if (fix.action === "body") return allow.has("body-font") || allow.has("body-size") || allow.has("CHK-C004") || allow.has("CHK-C005");
+	if (fix.action === "title") return allow.has("title-font") || allow.has("title-align") || allow.has("title-size");
+	if (String(fix.action || "").startsWith("heading") && !fix.ref_check) return allow.has(`${fix.action}-font`) || allow.has(`${fix.action}-size`) || allow.has(fix.action);
+	return Boolean(fix.ref_check) && allow.has(fix.ref_check);
+}
+function applyOne(model, fix, common) {
+	const page = common.page ?? {};
+	if (fix.action === "set_page_size" || fix.action === "page") {
+		model.page = {
+			...model.page ?? {},
+			widthMm: page.width_mm ?? 210,
+			heightMm: page.height_mm ?? 297,
+			...fix.action === "page" ? {
+				top: page.margin_top_mm,
+				bottom: page.margin_bottom_mm,
+				left: page.margin_left_mm,
+				right: page.margin_right_mm
+			} : {}
+		};
+		if (fix.action === "page") return;
+	}
+	if (fix.action === "set_page_margins") {
+		model.page = {
+			...model.page ?? {},
+			top: page.margin_top_mm,
+			bottom: page.margin_bottom_mm,
+			left: page.margin_left_mm,
+			right: page.margin_right_mm
+		};
+		return;
+	}
+	if (fix.action === "set_page_number") {
+		model.page = {
+			...model.page ?? {},
+			pageNumber: {
+				...model.page?.pageNumber ?? {},
+				font: "宋体",
+				size: 14,
+				align: "center",
+				show: true
+			}
+		};
+		return;
+	}
+	if (fix.action === "remove_extra_spaces") {
+		for (const paragraph of model.paragraphs ?? []) paragraph.text = String(paragraph.text ?? "").replace(/ {2,}/g, " ");
+		return;
+	}
+	if (fix.action === "remove_extra_blank_lines") {
+		model.paragraphs = collapseBlankParagraphs(model.paragraphs ?? []);
+		return;
+	}
+	if (fix.action === "normalize_punctuation") {
+		for (const paragraph of model.paragraphs ?? []) paragraph.text = normalizePunctuation(String(paragraph.text ?? ""));
+		return;
+	}
+	if (fix.action === "normalize_headings") {
+		normalizeHeadings(model);
+		return;
+	}
+	if (fix.action === "convert_markdown" || fix.action === "strip_markdown") {
+		model.paragraphs = (model.paragraphs ?? []).flatMap((paragraph) => {
+			const text = stripMarkdownMarks(String(paragraph.text ?? ""));
+			if (/^[-*_]{3,}$/.test(text.trim())) return [];
+			return [{
+				...paragraph,
+				text
+			}];
+		});
+		return;
+	}
+	const legacy = fix.action === "title" || fix.action === "body" || /^heading[1-4]$/.test(fix.action || "");
+	const role = fix.action === "heading4" ? "heading4" : legacy ? fix.action : roleNameOf(fix.target);
+	const spec = common[role] ?? common.heading ?? {};
+	for (const paragraph of model.paragraphs ?? []) {
+		if (paragraph.role !== role) continue;
+		if (fix.action === "set_font" || fix.action === "heading4") paragraph.font = fix.value || spec.font || "仿宋_GB2312";
+		if (fix.action === "set_size") paragraph.size = Number(String(fix.value).replace(/pt$/, ""));
+		if (fix.action === "set_alignment") paragraph.align = fix.value;
+		if (fix.action === "set_line_spacing") paragraph.line = Number(String(fix.value).replace(/pt$/, ""));
+		if (fix.action === "set_indent") paragraph.firstLineIndent = Number(String(fix.value).replace(/em$/, ""));
+		if (fix.action === "set_bold") paragraph.bold = fix.value === true || fix.value === "true";
+		if (legacy && fix.action !== "heading4") {
+			if (spec.font) paragraph.font = spec.font;
+			if (spec.size_pt) paragraph.size = spec.size_pt;
+			if (spec.align) paragraph.align = spec.align;
+			if (spec.line_pt) paragraph.line = spec.line_pt;
+			if (spec.first_indent_chars != null) paragraph.firstLineIndent = spec.first_indent_chars;
+		}
+	}
+}
+/** 按规则注入版头/红线/版记；已有版头或版记时不重复注入。 */
+function applyFormalChrome(model, rules = {}) {
+	const layout = rules.layout?.formal ?? {};
+	if (layout.enabled === false) return model;
+	const paragraphs = [...model.paragraphs ?? []];
+	const roles = new Set(paragraphs.map((item) => item.role));
+	if (!roles.has("header_org") && !roles.has("red_line")) {
+		const header = [];
+		const org = String(layout.issuing_org ?? "××××××文件").trim();
+		if (org) header.push({
+			role: "header_org",
+			text: org,
+			font: "方正小标宋简体",
+			size: 30,
+			align: "center",
+			color: "#E00000"
+		});
+		const number = String(layout.document_number ?? "").trim();
+		if (number) header.push({
+			role: "header_number",
+			text: number,
+			font: "仿宋_GB2312",
+			size: 16,
+			align: "center"
+		});
+		header.push({
+			role: "red_line",
+			text: "",
+			font: "仿宋_GB2312",
+			size: 16,
+			align: "center"
+		});
+		paragraphs.unshift(...header);
+	}
+	if (!roles.has("footer_line") && !roles.has("footer_info")) {
+		const footer = [{
+			role: "footer_line",
+			text: "",
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "center"
+		}];
+		const cc = String(layout.cc ?? "").trim();
+		if (cc) footer.push({
+			role: "cc",
+			text: cc.startsWith("抄送") ? cc : `抄送：${cc}`,
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "left"
+		});
+		const printer = String(layout.printer ?? "").trim();
+		const printDate = String(layout.print_date ?? chineseToday()).trim();
+		if (printer || printDate) footer.push({
+			role: "footer_info",
+			text: `${printer}${printer && printDate ? "　" : ""}${printDate}印发`,
+			font: "仿宋_GB2312",
+			size: 14,
+			align: "right"
+		});
+		paragraphs.push(...footer);
+	}
+	return {
+		...model,
+		paragraphs,
+		meta: {
+			...model.meta ?? {},
+			layoutProfile: model.meta?.layoutProfile || "formal",
+			chrome: true
+		}
+	};
+}
+function chineseToday() {
+	const now = /* @__PURE__ */ new Date();
+	return `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日`;
+}
+/** 按官方样式模板 sample 生成预览模型；无 sample 时回退到通用示例。 */
+function sampleModel(type, name, styleTemplate = null) {
+	const sample = styleTemplate?.sample;
+	if (sample && (sample.title || sample.paragraphs && sample.paragraphs.length)) return {
+		type,
+		page: pageFromStyle(styleTemplate),
+		paragraphs: paragraphsFromSample(sample, styleTemplate.styles || {}, type),
+		tables: [],
+		meta: {
+			type,
+			layoutProfile: type === "table_sign" ? "table_sign" : "formal",
+			templateName: styleTemplate.name || name
+		}
+	};
+	const title = name || "示例公文";
+	return {
+		type,
+		page: standardPage(),
+		paragraphs: [
+			{
+				role: "title",
+				text: title,
+				font: "方正小标宋简体",
+				size: 22,
+				align: "center"
+			},
+			{
+				role: "recipient",
+				text: "各有关单位：",
+				font: "仿宋_GB2312",
+				size: 16,
+				align: "left"
+			},
+			{
+				role: "body",
+				text: "现将有关事项通知如下。",
+				font: "仿宋_GB2312",
+				size: 16,
+				align: "justify",
+				line: 28,
+				firstLineIndent: 2
+			},
+			{
+				role: "body",
+				text: "特此通知。",
+				font: "仿宋_GB2312",
+				size: 16,
+				align: "justify",
+				line: 28,
+				firstLineIndent: 2
+			},
+			{
+				role: "signature",
+				text: "发文机关名称",
+				font: "仿宋_GB2312",
+				size: 16,
+				align: "right"
+			},
+			{
+				role: "date",
+				text: "2026年11月25日",
+				font: "仿宋_GB2312",
+				size: 16,
+				align: "right"
+			}
+		],
+		tables: [],
+		meta: {
+			type,
+			layoutProfile: "formal"
+		}
+	};
+}
+function isSampleRecipient(text) {
+	if (!/[:：]$/.test(text)) return false;
+	if (/[，,；;。！？]/.test(text)) return false;
+	if (text.length > 36) return false;
+	if (/^(时间|地点|主持人|出席|缺席|记录)/.test(text)) return false;
+	if (/^[一二三四五六七八九十\d]/.test(text)) return false;
+	return true;
+}
+function pageFromStyle(styleTemplate) {
+	const margins = styleTemplate?.page?.margins || {};
+	return {
+		widthMm: 210,
+		heightMm: 297,
+		top: parseMarginMm(margins.top, 37),
+		bottom: parseMarginMm(margins.bottom, 35),
+		left: parseMarginMm(margins.left, 28),
+		right: parseMarginMm(margins.right, 26)
+	};
+}
+function parsePt(value, fallback = 16) {
+	if (value == null || value === "") return fallback;
+	const n = Number(String(value).replace(/pt/i, "").trim());
+	return Number.isFinite(n) ? n : fallback;
+}
+function parseMarginMm(value, fallback) {
+	if (value == null || value === "") return fallback;
+	const text = String(value).trim();
+	const n = Number(text.replace(/cm|mm/i, "").trim());
+	if (!Number.isFinite(n)) return fallback;
+	return /cm/i.test(text) ? n * 10 : n;
+}
+function styleFields(def = {}, defaults = {}) {
+	const fields = {
+		font: def.font_east_asia || defaults.font || "仿宋_GB2312",
+		size: parsePt(def.size, defaults.size ?? 16),
+		align: def.alignment || defaults.align || "left"
+	};
+	if (def.bold ?? defaults.bold) fields.bold = true;
+	const line = def.line_spacing != null ? parsePt(def.line_spacing, defaults.line ?? 28) : defaults.line;
+	if (line != null) fields.line = line;
+	if (def.first_line_indent != null) {
+		const raw = String(def.first_line_indent);
+		fields.firstLineIndent = /em/i.test(raw) ? Number(raw.replace(/em/i, "").trim()) || defaults.firstLineIndent || 2 : defaults.firstLineIndent;
+	} else if (defaults.firstLineIndent != null) fields.firstLineIndent = defaults.firstLineIndent;
+	return fields;
+}
+function paragraphsFromSample(sample, styles, type) {
+	const titleStyle = styleFields(styles.title, {
+		font: "方正小标宋简体",
+		size: 22,
+		align: "center"
+	});
+	const bodyStyle = styleFields(styles.body, {
+		font: type === "table_sign" ? "方正小标宋简体" : "仿宋_GB2312",
+		size: type === "table_sign" ? 50 : 16,
+		align: type === "table_sign" ? "center" : "justify",
+		line: type === "table_sign" ? void 0 : 28,
+		firstLineIndent: type === "table_sign" ? void 0 : 2,
+		bold: type === "table_sign"
+	});
+	const subtitleStyle = styleFields(styles.subtitle, {
+		font: "黑体",
+		size: 16,
+		align: "left",
+		bold: true,
+		line: 28
+	});
+	const sigStyle = styleFields(styles.signature, {
+		font: "仿宋_GB2312",
+		size: 16,
+		align: "right"
+	});
+	const trimmed = (sample.paragraphs || []).map((item) => String(item ?? "")).map((item) => item.trim());
+	const paragraphs = [];
+	if (sample.title) paragraphs.push({
+		role: "title",
+		text: String(sample.title),
+		font: titleStyle.font,
+		size: titleStyle.size,
+		align: titleStyle.align || "center",
+		...titleStyle.bold ? { bold: true } : {}
+	});
+	if (type === "table_sign") {
+		for (const text of trimmed) {
+			if (!text) continue;
+			paragraphs.push({
+				role: "body",
+				text,
+				font: bodyStyle.font,
+				size: bodyStyle.size,
+				align: "center",
+				bold: true
+			});
+		}
+		return paragraphs;
+	}
+	let dateIdx = -1;
+	let sigIdx = -1;
+	for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+		if (!trimmed[i]) continue;
+		if (dateIdx < 0 && /年.+月.+日/.test(trimmed[i])) {
+			dateIdx = i;
+			continue;
+		}
+		if (dateIdx >= 0 && sigIdx < 0) {
+			sigIdx = i;
+			break;
+		}
+		if (sigIdx < 0 && /^（单位名称）$/.test(trimmed[i])) {
+			sigIdx = i;
+			break;
+		}
+	}
+	for (let i = 0; i < trimmed.length; i += 1) {
+		const text = trimmed[i];
+		if (!text) continue;
+		if (i === dateIdx) {
+			paragraphs.push({
+				role: "date",
+				text,
+				font: sigStyle.font,
+				size: sigStyle.size,
+				align: "right"
+			});
+			continue;
+		}
+		if (i === sigIdx) {
+			paragraphs.push({
+				role: "signature",
+				text,
+				font: sigStyle.font,
+				size: sigStyle.size,
+				align: "right"
+			});
+			continue;
+		}
+		const inferred = inferRole(text);
+		if (String(inferred.role || "").startsWith("heading")) {
+			const level = inferred.level || Number(String(inferred.role).slice(-1)) || 1;
+			const font = level === 1 ? subtitleStyle.font || "黑体" : level === 2 ? "楷体_GB2312" : "仿宋_GB2312";
+			paragraphs.push({
+				role: `heading${level}`,
+				headingLevel: level,
+				text,
+				font,
+				size: 16,
+				align: "left",
+				...level === 1 || level === 3 ? { bold: true } : {},
+				...subtitleStyle.line != null ? { line: subtitleStyle.line } : {}
+			});
+			continue;
+		}
+		if (isSampleRecipient(text)) {
+			paragraphs.push({
+				role: "recipient",
+				text,
+				font: bodyStyle.font,
+				size: bodyStyle.size,
+				align: "left"
+			});
+			continue;
+		}
+		const isMeta = /^(时间|地点|主持人|出席人员|缺席人员|记录人)[:：]/.test(text);
+		paragraphs.push({
+			role: "body",
+			text,
+			font: bodyStyle.font,
+			size: bodyStyle.size,
+			align: isMeta ? "left" : bodyStyle.align || "justify",
+			...bodyStyle.line != null ? { line: bodyStyle.line } : {},
+			...!isMeta && bodyStyle.firstLineIndent != null ? { firstLineIndent: bodyStyle.firstLineIndent } : {}
+		});
+	}
+	return paragraphs;
 }
 function standardPage() {
 	return {
@@ -1104,27 +2694,26 @@ function standardPage() {
 		right: 26
 	};
 }
-function issue(id, severity, name, field, original, fix, message, standardRef = "", paragraph = null) {
+function issue(id, severity, name, field, original, fix, message, standardRef = "", paragraph = null, location = "") {
 	return {
 		id,
 		rule_id: id,
 		severity,
+		check_type: "format",
 		name,
 		field,
+		location: location || "document",
 		original: String(original ?? "").slice(0, 120),
 		fix,
 		suggestion: fix,
+		reason: message || fix,
 		message: message || fix,
-		standard_ref: standardRef,
-		paragraphIndex: paragraph ? void 0 : void 0,
+		standard_ref: resolveStandardRef(id, standardRef),
 		selected: true
 	};
 }
 function pageLabel(page) {
 	return `${page.widthMm || "?"}×${page.heightMm || "?"}mm`;
-}
-function pageMarginLabel(page) {
-	return `上${page.top} 下${page.bottom} 左${page.left} 右${page.right}`;
 }
 function roleName(role) {
 	return {
@@ -1142,7 +2731,13 @@ function roleName(role) {
 		attachment: "附件说明",
 		issuer: "签发人",
 		colophon: "版记",
-		cc: "抄送"
+		cc: "抄送",
+		header_org: "发文机关标志",
+		header_number: "发文字号",
+		header_signer: "签发人",
+		red_line: "红色分隔线",
+		footer_line: "版记分隔线",
+		footer_info: "印发信息"
 	}[role] ?? role;
 }
 // dsh/dark-bid.js
@@ -1242,6 +2837,8 @@ function extractFormat(model, options = {}) {
 	const paragraphs = model?.paragraphs ?? [];
 	const title = paragraphs.find((item) => item.role === "title") ?? paragraphs[0];
 	const body = paragraphs.find((item) => item.role === "body") ?? paragraphs.find((item) => item.role !== "title");
+	const signature = paragraphs.find((item) => item.role === "signature");
+	const date = paragraphs.find((item) => item.role === "date");
 	const page = model?.page ?? {};
 	const name = String(options.name ?? "导入模板").trim() || "导入模板";
 	const id = safeId$1(options.id || name);
@@ -1267,49 +2864,115 @@ function extractFormat(model, options = {}) {
 		}
 	};
 	const structure = uniqueRoles(paragraphs);
-	const yaml = toYaml({
+	const check_rules = [{
+		id: "title-font",
+		name: "标题字体",
+		severity: "P0",
+		field: "title.font",
+		expected: common.title.font,
+		message: `标题使用${common.title.font}`
+	}, {
+		id: "body-font",
+		name: "正文字体",
+		severity: "P0",
+		field: "body.font",
+		expected: common.body.font,
+		message: `正文使用${common.body.font}`
+	}];
+	const fix_rules = [
+		{
+			id: "fix-page",
+			action: "page"
+		},
+		{
+			id: "fix-title",
+			action: "title"
+		},
+		{
+			id: "fix-body",
+			action: "body"
+		}
+	];
+	const yamlObject = {
 		name,
 		title_prefix: name,
+		document_type: id,
 		structure,
 		common,
-		check_rules: [{
-			id: "title-font",
-			name: "标题字体",
-			severity: "P0",
-			field: "title.font",
-			expected: common.title.font,
-			message: `标题使用${common.title.font}`
-		}, {
-			id: "body-font",
-			name: "正文字体",
-			severity: "P0",
-			field: "body.font",
-			expected: common.body.font,
-			message: `正文使用${common.body.font}`
-		}],
-		fix_rules: [
-			{
-				id: "fix-page",
-				action: "page"
-			},
-			{
-				id: "fix-title",
-				action: "title"
-			},
-			{
-				id: "fix-body",
-				action: "body"
-			}
-		]
-	});
+		check_rules,
+		fix_rules
+	};
+	const yaml = toYaml(yamlObject);
+	const sections = {
+		title: title ? sectionDetail(title) : null,
+		body: body ? sectionDetail(body) : null,
+		signature: signature ? sectionDetail(signature) : null,
+		date: date ? sectionDetail(date) : null,
+		page_setup: {
+			font: "-",
+			size: "-",
+			align: "-",
+			first_line_indent: "-",
+			line_spacing: "-",
+			bold: false,
+			width_mm: common.page.width_mm,
+			height_mm: common.page.height_mm,
+			margin_top_mm: common.page.margin_top_mm,
+			margin_bottom_mm: common.page.margin_bottom_mm,
+			margin_left_mm: common.page.margin_left_mm,
+			margin_right_mm: common.page.margin_right_mm
+		}
+	};
+	const format_info = {
+		title: {
+			label: "公文标题",
+			count: paragraphs.filter((item) => item.role === "title").length,
+			format: `${common.title.font} / ${common.title.size_pt}pt / ${common.title.align}`
+		},
+		body: {
+			label: "正文",
+			count: paragraphs.filter((item) => item.role === "body").length,
+			format: `${common.body.font} / ${common.body.size_pt}pt / 行距 ${common.body.line_pt}pt`
+		},
+		page_setup: {
+			label: "页面设置",
+			count: 0,
+			format: `上下 ${common.page.margin_top_mm}/${common.page.margin_bottom_mm}mm · 左右 ${common.page.margin_left_mm}/${common.page.margin_right_mm}mm`
+		}
+	};
+	if (signature) format_info.signature = {
+		label: "落款",
+		count: 1,
+		format: `${signature.font || "-"} / ${signature.size || "-"}pt`
+	};
 	return {
+		success: true,
 		id,
 		name,
+		template_name: name,
+		document_type: id,
 		description: String(options.description ?? `从文档提取的${name}格式`),
 		category: "自定义",
 		structure,
 		common,
+		format_info,
+		sections,
+		page_setup: common.page,
+		check_rules_count: check_rules.length,
+		fix_rules_count: fix_rules.length,
+		yaml_preview: yaml,
+		yaml_content: yamlObject,
 		rules: yaml
+	};
+}
+function sectionDetail(para) {
+	return {
+		font: para.font || "-",
+		size: para.size || "-",
+		align: para.align || "-",
+		first_line_indent: para.firstIndent ?? para.first_line_indent ?? "-",
+		line_spacing: para.line || "-",
+		bold: Boolean(para.bold)
 	};
 }
 function uniqueRoles(paragraphs) {
@@ -1331,21 +2994,21 @@ function toYaml(value, indent = 0) {
 				const entries = Object.entries(item);
 				if (!entries.length) return `${pad}- {}\n`;
 				const [firstKey, firstVal] = entries[0];
-				return `${pad}- ${firstKey}: ${formatScalar(firstVal)}\n` + entries.slice(1).map(([key, val]) => {
+				return `${pad}- ${firstKey}: ${formatScalar$1(firstVal)}\n` + entries.slice(1).map(([key, val]) => {
 					if (val && typeof val === "object") return `${pad}  ${key}:\n${toYaml(val, indent + 2)}`;
-					return `${pad}  ${key}: ${formatScalar(val)}\n`;
+					return `${pad}  ${key}: ${formatScalar$1(val)}\n`;
 				}).join("");
 			}
-			return `${pad}- ${formatScalar(item)}\n`;
+			return `${pad}- ${formatScalar$1(item)}\n`;
 		}).join("");
 	}
 	if (value && typeof value === "object") return Object.entries(value).map(([key, val]) => {
 		if (val && typeof val === "object") return `${pad}${key}:\n${toYaml(val, indent + 1)}`;
-		return `${pad}${key}: ${formatScalar(val)}\n`;
+		return `${pad}${key}: ${formatScalar$1(val)}\n`;
 	}).join("");
-	return `${pad}${formatScalar(value)}\n`;
+	return `${pad}${formatScalar$1(value)}\n`;
 }
-function formatScalar(value) {
+function formatScalar$1(value) {
 	if (typeof value === "number" || typeof value === "boolean") return String(value);
 	const text = String(value ?? "");
 	if (/[:#\n]|^\s|\s$/.test(text)) return JSON.stringify(text);
@@ -1357,6 +3020,30 @@ function safeId$1(value) {
 	return raw.slice(0, 48);
 }
 // dsh/store.js
+const DEFAULT_ICONS = {
+	notice: "📄",
+	request: "📝",
+	report: "📊",
+	letter: "✉️",
+	meeting: "🗓️",
+	decision: "⚖️",
+	announcement: "📢",
+	notice_public: "📣",
+	opinion: "💡",
+	reply: "✅",
+	minutes: "📋",
+	instruction: "👉",
+	work_plan: "📋",
+	summary: "📝",
+	regulation: "📜",
+	communique: "📰",
+	resolution: "🗳️",
+	command: "⚔️",
+	bill: "📑",
+	bulletin: "🔔",
+	table_sign: "🏷️",
+	technical_proposal: "🔧"
+};
 async function loadRules(packageRoot, dataRoot, type) {
 	const common = parseRules(await readFile(join(packageRoot, "rules", "_common.yaml"), "utf8"));
 	let id = "notice";
@@ -1370,30 +3057,99 @@ async function loadRules(packageRoot, dataRoot, type) {
 	if (!fallback) throw new Error(`没有${type}的规则`);
 	return mergeRules(common, parseRules(override ?? fallback));
 }
+/** 读取官方/用户样式模板（含 sample 示例正文），供模板中心实时排版预览。 */
+async function loadStyleTemplate(packageRoot, dataRoot, id) {
+	let templateId;
+	try {
+		templateId = safeId(id || "notice");
+	} catch {
+		templateId = "notice";
+	}
+	const candidates = [join(dataRoot, "templates", `${templateId}.yaml`), join(packageRoot, "templates", "official", `${templateId}.yaml`)];
+	for (const file of candidates) {
+		const text = await readOptional(file);
+		if (text) return parseRules(text);
+	}
+	return null;
+}
 async function listTemplates(packageRoot, dataRoot) {
-	return [...JSON.parse(await readFile(join(packageRoot, "templates", "catalog.json"), "utf8")), ...await readJson(join(dataRoot, "templates.json"), [])];
+	const builtin = JSON.parse(await readFile(join(packageRoot, "templates", "catalog.json"), "utf8"));
+	const users = await readJson(join(dataRoot, "templates.json"), []);
+	const enriched = [];
+	for (const item of builtin) {
+		const hasOfficial = await fileExists(join(packageRoot, "rules", `${item.id}.yaml`));
+		const hasUser = await fileExists(join(dataRoot, "rules", `${item.id}.yaml`));
+		enriched.push({
+			...item,
+			icon: item.icon || DEFAULT_ICONS[item.id] || "📄",
+			has_rules: hasOfficial || hasUser,
+			source: "official",
+			builtin: true
+		});
+	}
+	for (const item of users) {
+		const hasUser = await fileExists(join(dataRoot, "rules", `${item.id}.yaml`));
+		enriched.push({
+			...item,
+			icon: item.icon || "📋",
+			category: item.category || "自定义",
+			has_rules: hasUser || Boolean(item.rules),
+			source: "user",
+			builtin: false
+		});
+	}
+	return enriched;
 }
 async function saveTemplate(dataRoot, input) {
 	const name = String(input?.name ?? "").trim();
-	const id = normalizeId(input?.id, name);
+	const id = normalizeId(input?.id ?? input?.document_type, name);
 	if (!name) throw new Error("模板需要名称");
 	const file = join(dataRoot, "templates.json");
 	const templates = await readJson(file, []);
 	if (templates.some((item) => item.id === id)) throw new Error("模板已存在");
+	const description = String(input.description ?? "");
+	const icon = String(input.icon ?? "📋");
 	const template = {
 		id,
 		name,
-		description: String(input.description ?? ""),
+		description,
 		category: String(input.category ?? "自定义"),
+		icon,
 		builtin: false
 	};
 	await mkdir(dataRoot, { recursive: true });
 	await writeFile(file, JSON.stringify([...templates, template], null, 2));
-	if (input.rules) {
+	const yamlText = resolveRulesYaml(input, name, id);
+	if (yamlText) {
 		await mkdir(join(dataRoot, "rules"), { recursive: true });
-		await writeFile(join(dataRoot, "rules", `${id}.yaml`), String(input.rules));
+		await writeFile(join(dataRoot, "rules", `${id}.yaml`), yamlText);
 	}
-	return template;
+	return {
+		...template,
+		has_rules: Boolean(yamlText),
+		source: "user"
+	};
+}
+function resolveRulesYaml(input, name, id) {
+	if (input?.rules) return String(input.rules);
+	if (input?.yaml_content && typeof input.yaml_content === "object") return objectToYaml({
+		...input.yaml_content,
+		name: input.yaml_content.name || name,
+		document_type: id
+	});
+	if (Array.isArray(input?.check_rules) && input.check_rules.length) return objectToYaml({
+		name,
+		document_type: id,
+		structure: [
+			"title",
+			"body",
+			"signature",
+			"date"
+		],
+		check_rules: input.check_rules,
+		fix_rules: input.fix_rules || []
+	});
+	return null;
 }
 async function updateTemplateRules(packageRoot, dataRoot, id, rulesText) {
 	const templateId = safeId(id);
@@ -1403,6 +3159,21 @@ async function updateTemplateRules(packageRoot, dataRoot, id, rulesText) {
 	return {
 		id: templateId,
 		saved: true
+	};
+}
+async function getTemplateRulesText(packageRoot, dataRoot, id) {
+	const templateId = safeId(id);
+	const meta = (await listTemplates(packageRoot, dataRoot)).find((item) => item.id === templateId);
+	if (!meta) throw new Error("模板不存在");
+	const userText = await readOptional(join(dataRoot, "rules", `${templateId}.yaml`));
+	const officialText = await readOptional(join(packageRoot, "rules", `${templateId}.yaml`));
+	const yaml_text = userText ?? officialText ?? "";
+	return {
+		id: templateId,
+		name: meta.name,
+		source: userText ? "user" : "official",
+		yaml_text,
+		content: yaml_text ? parseRules(yaml_text) : {}
 	};
 }
 async function deleteUserTemplate(dataRoot, id) {
@@ -1418,6 +3189,113 @@ async function deleteUserTemplate(dataRoot, id) {
 	return {
 		id: templateId,
 		deleted: true
+	};
+}
+async function listRuleFiles(packageRoot, dataRoot, source = "all") {
+	const result = [];
+	if (source === "all" || source === "official") result.push(...await collectRules(join(packageRoot, "rules"), "official"));
+	if (source === "all" || source === "user") result.push(...await collectRules(join(dataRoot, "rules"), "user"));
+	return result;
+}
+async function collectRules(dir, source_type) {
+	let names = [];
+	try {
+		names = await readdir(dir);
+	} catch {
+		return [];
+	}
+	const items = [];
+	for (const name of names.sort()) {
+		if (!name.endsWith(".yaml") || name.startsWith("_")) continue;
+		const key = name.replace(/\.yaml$/i, "");
+		const path = join(dir, name);
+		const info = await stat(path);
+		let display = key;
+		try {
+			const parsed = parseRules(await readFile(path, "utf8"));
+			display = parsed.name || parsed.template_name || key;
+		} catch {}
+		items.push({
+			key,
+			name: display,
+			source_type,
+			path,
+			size: info.size,
+			enabled: true
+		});
+	}
+	return items;
+}
+async function getRuleContent(packageRoot, dataRoot, key, sourceType = "all") {
+	const id = safeId(key);
+	const candidates = [];
+	if (sourceType === "all" || sourceType === "user") candidates.push(["user", join(dataRoot, "rules", `${id}.yaml`)]);
+	if (sourceType === "all" || sourceType === "official") candidates.push(["official", join(packageRoot, "rules", `${id}.yaml`)]);
+	for (const [source_type, path] of candidates) {
+		const text = await readOptional(path);
+		if (text == null) continue;
+		return {
+			key: id,
+			source_type,
+			yaml_text: text,
+			content: parseRules(text)
+		};
+	}
+	return null;
+}
+async function importRule(dataRoot, key, yamlText) {
+	const id = safeId(key);
+	const text = String(yamlText ?? "").trim();
+	if (!text) throw new Error("YAML 内容不能为空");
+	let parsed;
+	try {
+		parsed = parseRules(text);
+	} catch (error) {
+		throw new Error(error instanceof Error ? error.message : "YAML 无效");
+	}
+	await mkdir(join(dataRoot, "rules"), { recursive: true });
+	await writeFile(join(dataRoot, "rules", `${id}.yaml`), text.endsWith("\n") ? text : `${text}\n`);
+	const file = join(dataRoot, "templates.json");
+	const templates = await readJson(file, []);
+	if (!templates.some((item) => item.id === id)) {
+		const name = parsed.name || parsed.template_name || id;
+		templates.push({
+			id,
+			name,
+			description: String(parsed.description || "导入的自定义规则"),
+			category: "自定义",
+			icon: "📋",
+			builtin: false
+		});
+		await mkdir(dataRoot, { recursive: true });
+		await writeFile(file, JSON.stringify(templates, null, 2));
+	}
+	return {
+		success: true,
+		key: id
+	};
+}
+async function exportRule(packageRoot, dataRoot, key, sourceType = "all") {
+	const rule = await getRuleContent(packageRoot, dataRoot, key, sourceType);
+	if (!rule) throw new Error("规则不存在");
+	return {
+		key: rule.key,
+		source_type: rule.source_type,
+		yaml_text: rule.yaml_text
+	};
+}
+async function deleteUserRule(dataRoot, key) {
+	const id = safeId(key);
+	const path = join(dataRoot, "rules", `${id}.yaml`);
+	if (!await fileExists(path)) throw new Error("只能删除用户规则");
+	await unlink(path);
+	const file = join(dataRoot, "templates.json");
+	const templates = await readJson(file, []);
+	const next = templates.filter((item) => item.id !== id);
+	if (next.length !== templates.length) await writeFile(file, JSON.stringify(next, null, 2));
+	return {
+		success: true,
+		key: id
 	};
 }
 async function listHistory(dataRoot) {
@@ -1520,6 +3398,43 @@ async function readJson(file, fallback) {
 		return fallback;
 	}
 }
+async function fileExists(path) {
+	try {
+		await stat(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function objectToYaml(value, indent = 0) {
+	const pad = "  ".repeat(indent);
+	if (Array.isArray(value)) {
+		if (!value.length) return `${pad}[]\n`;
+		return value.map((item) => {
+			if (item && typeof item === "object" && !Array.isArray(item)) {
+				const entries = Object.entries(item);
+				if (!entries.length) return `${pad}- {}\n`;
+				const [firstKey, firstVal] = entries[0];
+				return `${pad}- ${firstKey}: ${formatScalar(firstVal)}\n` + entries.slice(1).map(([key, val]) => {
+					if (val && typeof val === "object") return `${pad}  ${key}:\n${objectToYaml(val, indent + 2)}`;
+					return `${pad}  ${key}: ${formatScalar(val)}\n`;
+				}).join("");
+			}
+			return `${pad}- ${formatScalar(item)}\n`;
+		}).join("");
+	}
+	if (value && typeof value === "object") return Object.entries(value).map(([key, val]) => {
+		if (val && typeof val === "object") return `${pad}${key}:\n${objectToYaml(val, indent + 1)}`;
+		return `${pad}${key}: ${formatScalar(val)}\n`;
+	}).join("");
+	return `${pad}${formatScalar(value)}\n`;
+}
+function formatScalar(value) {
+	if (typeof value === "number" || typeof value === "boolean") return String(value);
+	const text = String(value ?? "");
+	if (/[:#\n]|^\s|\s$/.test(text)) return JSON.stringify(text);
+	return text;
+}
 function normalizeId(id, name) {
 	const raw = String(id ?? "").trim().toLowerCase();
 	if (raw) return safeId(raw);
@@ -1571,17 +3486,17 @@ function apply(ctx, config) {
 		[
 			"POST",
 			"/api/plugin/taichi_official_doc/markdown",
-			(body) => markdownDownload(body)
+			(body) => markdownDownload(root, body)
 		],
 		[
 			"POST",
 			"/api/plugin/taichi_official_doc/markdown/preview",
-			(body) => markdownPreview(body)
+			(body) => markdownPreview(root, body)
 		],
 		[
 			"POST",
 			"/api/plugin/taichi_official_doc/markdown/download",
-			(body) => markdownDownload(body)
+			(body) => markdownDownload(root, body)
 		],
 		[
 			"GET",
@@ -1609,6 +3524,11 @@ function apply(ctx, config) {
 			(body) => applyTemplate(PACKAGE_ROOT, root, body)
 		],
 		[
+			"GET",
+			"/api/plugin/taichi_official_doc/templates/rule",
+			(_body, request) => getTemplateRules(PACKAGE_ROOT, root, request)
+		],
+		[
 			"POST",
 			"/api/plugin/taichi_official_doc/templates/rules",
 			(body) => updateTemplateRules(PACKAGE_ROOT, root, body?.id, body?.rules)
@@ -1617,6 +3537,31 @@ function apply(ctx, config) {
 			"POST",
 			"/api/plugin/taichi_official_doc/templates/delete",
 			(body) => deleteUserTemplate(root, body?.id)
+		],
+		[
+			"GET",
+			"/api/plugin/taichi_official_doc/rules",
+			(_body, request) => listRules(PACKAGE_ROOT, root, request)
+		],
+		[
+			"GET",
+			"/api/plugin/taichi_official_doc/rules/item",
+			(_body, request) => ruleItem(PACKAGE_ROOT, root, request)
+		],
+		[
+			"POST",
+			"/api/plugin/taichi_official_doc/rules/import",
+			(body) => importRule(root, body?.key, body?.yaml_text)
+		],
+		[
+			"POST",
+			"/api/plugin/taichi_official_doc/rules/export",
+			(body) => exportRule(PACKAGE_ROOT, root, body?.key, body?.source_type || "all")
+		],
+		[
+			"POST",
+			"/api/plugin/taichi_official_doc/rules/delete",
+			(body) => deleteUserRule(root, body?.key)
 		],
 		[
 			"GET",
@@ -1638,24 +3583,60 @@ function apply(ctx, config) {
 			"/api/plugin/taichi_official_doc/meta",
 			async () => ({
 				version: JSON.parse(await readFile(join(PACKAGE_ROOT, "package.json"), "utf8")).version,
-				rules: await availableRuleCount(PACKAGE_ROOT),
-				account: await loadAccount(root)
+				rules: await availableRuleCount(PACKAGE_ROOT)
 			})
 		],
 		[
+			"POST",
+			"/api/plugin/taichi_official_doc/ai",
+			(body) => {
+				if (body?.action === "apply") return applyAiSuggestions(root, body);
+				const llm = tryGetService(ctx, "llm");
+				const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
+				return runAiAction(root, {
+					action: body?.action,
+					prompt: body?.prompt,
+					provider: body?.provider,
+					model: body?.model,
+					reasoningEffort: body?.reasoningEffort,
+					selection: body?.selection,
+					llm,
+					agentDefaultModel
+				});
+			}
+		],
+		[
 			"GET",
-			"/api/plugin/taichi_official_doc/account",
-			() => loadAccount(root)
+			"/api/plugin/taichi_official_doc/ai/models",
+			async () => listAiCatalog({
+				llm: tryGetService(ctx, "llm"),
+				agentDefaultModel: tryGetService(ctx, "agentDefaultModel")
+			})
 		],
 		[
 			"POST",
-			"/api/plugin/taichi_official_doc/account/charge",
-			(body) => chargeAccount(root, body?.action)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/account/refund",
-			(body) => refundAccount(root, body?.action)
+			"/api/plugin/taichi_official_doc/ai/models/select",
+			async (body) => {
+				const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
+				const catalog = await listAiCatalog({
+					llm: tryGetService(ctx, "llm"),
+					agentDefaultModel
+				});
+				const selection = await selectAiModel({
+					agentDefaultModel,
+					selection: body?.selection ?? body,
+					catalog
+				});
+				return {
+					selection,
+					synced: Boolean(agentDefaultModel?.saveSelection),
+					catalog: {
+						...catalog,
+						selection,
+						default: selection
+					}
+				};
+			}
 		],
 		[
 			"GET",
@@ -1691,13 +3672,80 @@ async function readBody(request) {
 	}
 }
 function queryId(request) {
+	return queryParam(request, "id");
+}
+function queryParam(request, name) {
 	try {
-		return new URL(request.url, "http://local").searchParams.get("id");
+		return new URL(request.url, "http://local").searchParams.get(name);
 	} catch {
 		return null;
 	}
 }
+async function getTemplateRules(packageRoot, dataRoot, request) {
+	const id = queryParam(request, "id");
+	if (!id) throw new Error("缺少模板 id");
+	return getTemplateRulesText(packageRoot, dataRoot, id);
+}
+async function listRules(packageRoot, dataRoot, request) {
+	const source = queryParam(request, "source") || "all";
+	if (![
+		"all",
+		"official",
+		"user"
+	].includes(source)) throw new Error("source 无效");
+	const rules = await listRuleFiles(packageRoot, dataRoot, source);
+	return {
+		rules,
+		total: rules.length
+	};
+}
+async function ruleItem(packageRoot, dataRoot, request) {
+	const key = queryParam(request, "key");
+	const sourceType = queryParam(request, "source_type") || "all";
+	if (!key) throw new Error("缺少规则 key");
+	const rule = await getRuleContent(packageRoot, dataRoot, key, sourceType);
+	if (!rule) throw new Error("规则不存在");
+	return rule;
+}
 const MAX_UPLOAD_BYTES = 8388608;
+async function applyAiSuggestions(root, body) {
+	const job = await loadJob(root, body?.id);
+	const suggestions = Array.isArray(body?.suggestions) ? body.suggestions : [];
+	const model = structuredClone(job.model);
+	let applied = 0;
+	let skipped = 0;
+	for (const item of suggestions) {
+		const original = String(item?.original ?? "").trim();
+		const suggestion = String(item?.suggestion ?? "");
+		if (!original || suggestion === "") {
+			skipped += 1;
+			continue;
+		}
+		const paragraph = (model.paragraphs ?? []).find((entry) => String(entry.text ?? "").includes(original));
+		if (!paragraph) {
+			skipped += 1;
+			continue;
+		}
+		paragraph.text = String(paragraph.text).replace(original, suggestion);
+		applied += 1;
+	}
+	const issues = checkModel(model, await loadRules(PACKAGE_ROOT, root, job.type));
+	await saveJob(root, {
+		...job,
+		model,
+		issues
+	});
+	await updateHistoryStatus(root, job.id, "optimized");
+	return {
+		id: job.id,
+		type: job.type,
+		text: `已应用 ${applied} 项建议`,
+		applied,
+		skipped,
+		issues,
+		model: previewDto(model)
+	};
+}
 async function check(root, body) {
 	const type = body?.type || detectType(body?.filename);
 	const model = await modelFrom(body);
@@ -1783,18 +3831,27 @@ async function darkBidRedact(root, body) {
 		model: previewDto(next)
 	};
 }
-function markdownPreview(body) {
+async function markdownPreview(root, body) {
 	const text = String(body?.markdown ?? "");
 	if (!text.trim()) throw new Error("Markdown 不能为空");
-	return { model: previewDto(parseMarkdown(text, body?.type || "notice")) };
+	const type = body?.type || "notice";
+	const rules = await loadRules(PACKAGE_ROOT, root, type);
+	return { model: previewDto(applyFormalChrome(parseMarkdown(text, type), rules)) };
 }
-async function markdownDownload(body) {
+async function markdownDownload(root, body) {
 	const text = String(body?.markdown ?? "");
 	if (!text.trim() && !body?.model) throw new Error("Markdown 不能为空");
-	const model = body?.model ? hydrateModel(body.model) : parseMarkdown(text, body?.type || "notice");
+	const type = body?.type || body?.model?.type || "notice";
+	let model = body?.model ? hydrateModel(body.model) : parseMarkdown(text, type);
+	if (body?.layout) model = applyLayoutConfig(model, body.layout);
+	else if (!model.meta?.chrome) {
+		const rules = await loadRules(PACKAGE_ROOT, root, type);
+		model = applyFormalChrome(model, rules);
+	}
+	const arranged = !!body?.layout;
 	return {
 		model: previewDto(model),
-		filename: `${typeLabel(body?.type || model.type)}-草稿.docx`,
+		filename: `${typeLabel(type || model.type)}${arranged ? "（编排）" : "-草稿"}.docx`,
 		bytes: await writeDocx(model)
 	};
 }
@@ -1811,13 +3868,14 @@ async function applyTemplate(packageRoot, dataRoot, body) {
 		id,
 		name: id
 	};
+	const style = await loadStyleTemplate(packageRoot, dataRoot, id);
 	let model;
 	try {
 		const rules = await loadRules(packageRoot, dataRoot, id);
-		model = sampleModel(id, `${meta.name}（示例）`);
+		model = sampleModel(id, `${meta.name}（示例）`, style);
 		model = applyFixes(model, rules);
 	} catch {
-		model = sampleModel(id, `${meta.name}（示例）`);
+		model = sampleModel(id, `${meta.name}（示例）`, style);
 	}
 	return {
 		filename: `${meta.name || id}-模板.docx`,

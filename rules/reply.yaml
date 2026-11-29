@@ -6,3 +6,12 @@ structure:
   - body
   - signature
   - date
+check_rules:
+  - id: CHK-RP002
+    name: 批复结语检查
+    severity: P2
+    field: ending.check
+    pattern: 此复|特此批复
+    expected: 包含规范结语
+    message: 批复应以此复、特此批复等结语结尾
+    standard_ref: "7.3.3"
