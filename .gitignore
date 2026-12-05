@@ -2,3 +2,4 @@ node_modules/
 *.tgz
 data/
 .DS_Store
+.history

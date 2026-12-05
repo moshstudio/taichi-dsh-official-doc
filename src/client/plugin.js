@@ -139,6 +139,7 @@ function Page({ controller, t }) {
   const [meta, setMeta] = React.useState(null)
   const [markdown, setMarkdown] = React.useState('')
   const [markdownType, setMarkdownType] = React.useState('notice')
+  const [aiDrafting, setAiDrafting] = React.useState(false)
   const [showPreview, setShowPreview] = React.useState(false)
   const [sidebarHost, setSidebarHost] = React.useState(null)
   const [aiGroups, setAiGroups] = React.useState([])
@@ -255,6 +256,7 @@ function Page({ controller, t }) {
   const props = {
     result, setResult, previewModel, setPreviewModel, history, templates, types, stats, meta,
     markdown, setMarkdown, markdownType, setMarkdownType, showPreview, setShowPreview,
+    aiDrafting, setAiDrafting,
     aiGroups, aiSelection, setAiSelection, aiModelsLoading,
     run, busy, loadingDoc, notify, Button, controller, t,
     templateId: section === 'templates-rules' ? docId : null,

@@ -280,6 +280,8 @@ const entries = [
   ['downloadTemplate', '下载模板', 'Download'],
   ['editRules', '编辑规则', 'Edit rules'],
   ['aiDraft', 'AI 起草', 'AI draft'],
+  ['drafting', '正在起草…', 'Drafting…'],
+  ['draftingHint', '正在按模板生成完整公文，通常需要数十秒', 'Generating a full draft from the template; this may take a while.'],
   ['delete', '删除', 'Delete'],
   ['emptyCategory', '暂无该分类的模板', 'No templates in this category'],
   ['createStep1', '新增模板', 'New template'],

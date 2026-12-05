@@ -155,6 +155,7 @@ export const CSS = `
 [data-taichi-official-doc] .tod-ai-model-field>span{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;font-weight:500}
 [data-taichi-official-doc] .tod-ai-loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:28px 16px;text-align:center;color:var(--dsw-alias-label-secondary)}
 [data-taichi-official-doc] .tod-ai-loading strong{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}
+[data-taichi-official-doc] .tod-md-drafting{flex:1;min-height:160px}
 [data-taichi-official-doc] .tod-ai-summary{margin:0;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
 [data-taichi-official-doc] .tod-ai-analyze-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 [data-taichi-official-doc] .tod-arrange-item-tools .tod-icon-btn button[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}

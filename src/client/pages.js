@@ -69,7 +69,7 @@ function docMark(React) {
 }
 
 export function TemplatesBrowse({
-  templates, run, busy, notify, Button, setPreviewModel, setShowPreview, setMarkdown, controller, refresh, t,
+  templates, run, busy, notify, Button, setPreviewModel, setShowPreview, setMarkdown, setAiDrafting, controller, refresh, t,
   aiSelection = null
 }) {
   const React = require('react')
@@ -196,11 +196,18 @@ export function TemplatesBrowse({
                     {
                       id: 'draft',
                       label: t('aiDraft'),
-                      onSelect: () => run(() => runAi('draft', draftPrompt(item.name), aiSelection).then(payload => {
-                        setMarkdown?.(payload.text)
+                      disabled: busy,
+                      onSelect: () => {
+                        if (busy) return
+                        setMarkdown?.('')
+                        setPreviewModel?.(null)
+                        setAiDrafting?.(true)
                         controller?.choose?.('markdown')
-                        return payload
-                      }))
+                        run(() => runAi('draft', draftPrompt(item.name), aiSelection).then(payload => {
+                          setMarkdown?.(payload.text)
+                          return payload
+                        }).finally(() => setAiDrafting?.(false)))
+                      }
                     },
                     !item.builtin && item.source !== 'official'
                       ? {

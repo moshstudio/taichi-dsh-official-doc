@@ -19,7 +19,7 @@ import {
 } from '@dnd-kit/sortable'
 import { CSS as DndCss } from '@dnd-kit/utilities'
 import {
-  BoldGlyph, DropdownSelect, EmptyState, Field, Filters, HistoryGlyph, IconToolButton, OverflowMenu, PageShell, UnboldGlyph, ZoomToolbar, fill, primitives, readPreviewZoom
+  BoldGlyph, DropdownSelect, EmptyState, Field, Filters, HistoryGlyph, IconToolButton, OverflowMenu, PageShell, PrintGlyph, UnboldGlyph, ZoomToolbar, fill, primitives, readPreviewZoom
 } from './ui.js'
 
 const ACTION_ICON = {
@@ -916,6 +916,7 @@ function ArrangeSortableItem(props) {
 export function MarkdownView({
   markdown, setMarkdown, markdownType, setMarkdownType, types, previewModel, setPreviewModel,
   run, busy, Button, controller, t,
+  aiDrafting = false,
   aiGroups = [], aiSelection = null, setAiSelection, aiModelsLoading = false
 }) {
   const React = require('react')
@@ -941,6 +942,7 @@ export function MarkdownView({
 
   // 从编排/模板进入时预览有 model、编辑区可能仍为空：用 model 回填 Markdown
   React.useEffect(() => {
+    if (aiDrafting) return
     if (hydratedRef.current) return
     if (String(markdown || '').trim()) {
       hydratedRef.current = true
@@ -950,7 +952,7 @@ export function MarkdownView({
     hydratedRef.current = true
     setMarkdown(modelToMarkdown(previewModel))
     if (previewModel.type) setMarkdownType(previewModel.type)
-  }, [markdown, previewModel, setMarkdown, setMarkdownType])
+  }, [aiDrafting, markdown, previewModel, setMarkdown, setMarkdownType])
 
   React.useEffect(() => {
     if (liveModel) {
@@ -971,9 +973,15 @@ export function MarkdownView({
     setMarkdown(next)
   }
 
-  const empty = React.createElement('div', { className: 'tod-md-empty', role: 'status' },
-    React.createElement('strong', null, t('previewEmpty')),
-    React.createElement('span', null, t('previewEmptyHint')))
+  const empty = aiDrafting
+    ? React.createElement('div', { className: 'tod-md-empty', role: 'status' },
+      React.createElement('strong', null, t('drafting')),
+      React.createElement('span', null, t('draftingHint')))
+    : React.createElement('div', { className: 'tod-md-empty', role: 'status' },
+      React.createElement('strong', null, t('previewEmpty')),
+      React.createElement('span', null, t('previewEmptyHint')))
+
+  const locked = busy || aiDrafting
 
   const iconButton = (label, icon, onClick) => React.createElement(Tooltip, { label, side: 'bottom' },
     React.createElement(Button, {
@@ -999,20 +1007,24 @@ export function MarkdownView({
           model: displayModel, type: markdownType || displayModel?.type, layout: config
         }).then(download), { success: t('downloadedOk') }))) : null
   },
-    React.createElement('div', { className: 'tod-split' },
+    React.createElement('div', { className: 'tod-split', 'aria-busy': aiDrafting ? 'true' : undefined },
       React.createElement('div', { className: 'tod-md-pane' },
         React.createElement('div', { className: 'tod-md-editor' },
           React.createElement(TypeCombobox, {
             types, value: markdownType, onChange: setMarkdownType, t, label: t('chooseType')
           }),
           React.createElement(Field, { label: t('pasteMarkdown'), children: React.createElement('div', { className: 'tod-md-editor-body' },
-            React.createElement('textarea', {
-              'aria-label': t('pasteMarkdown'),
-              placeholder: t('markdownPlaceholder'),
-              value: markdown,
-              spellCheck: false,
-              onChange: event => markEdited(event.target.value)
-            })) }),
+            aiDrafting
+              ? React.createElement('div', { className: 'tod-ai-loading tod-md-drafting', role: 'status' },
+                React.createElement('strong', null, t('drafting')),
+                React.createElement('p', null, t('draftingHint')))
+              : React.createElement('textarea', {
+                'aria-label': t('pasteMarkdown'),
+                placeholder: t('markdownPlaceholder'),
+                value: markdown,
+                spellCheck: false,
+                onChange: event => markEdited(event.target.value)
+              })) }),
           React.createElement('div', { className: 'tod-md-toolbar' },
             React.createElement('div', { className: 'tod-md-actions-primary' },
               React.createElement(AiModelSelect, {
@@ -1025,37 +1037,37 @@ export function MarkdownView({
               React.createElement(Button, {
                 type: 'button', variant: 'outline', size: 'sm',
                 icon: React.createElement(IconListPenOutlineRegular, { size: 14 }),
-                disabled: busy || !hasContent,
+                disabled: locked || !hasContent,
                 onClick: () => run(() => runAi('polish', polishPrompt(markdown), aiSelection)
                   .catch(error => { throw new Error(aiErrorText(t, error)) })
                   .then(payload => { markEdited(payload.text); return payload }), { success: t('polishedOk') })
-              }, busy ? t('processing') : t('polish')),
+              }, locked ? t('processing') : t('polish')),
               React.createElement(Button, {
                 type: 'button', variant: 'ghost', size: 'sm',
                 icon: React.createElement(IconRefreshOutlineRegular, { size: 14 }),
-                disabled: busy || !hasContent,
+                disabled: locked || !hasContent,
                 onClick: () => run(() => runAi('deai', deaiPrompt(markdown), aiSelection)
                   .catch(error => { throw new Error(aiErrorText(t, error)) })
                   .then(payload => { markEdited(payload.text); return payload }), { success: t('polishedOk') })
-              }, busy ? t('processing') : t('deai')),
+              }, locked ? t('processing') : t('deai')),
               React.createElement(Button, {
                 type: 'button', variant: 'ghost', size: 'sm',
-                disabled: busy || !hasContent,
+                disabled: locked || !hasContent,
                 onClick: () => run(() => runAi('concise', concisePrompt(markdown), aiSelection)
                   .catch(error => { throw new Error(aiErrorText(t, error)) })
                   .then(payload => { markEdited(payload.text); return payload }), { success: t('polishedOk') })
-              }, busy ? t('processing') : t('concise')),
+              }, locked ? t('processing') : t('concise')),
               React.createElement(Button, {
                 type: 'button', variant: 'ghost', size: 'sm',
-                disabled: busy || !hasContent,
+                disabled: locked || !hasContent,
                 onClick: () => run(() => runAi('formal', formalPrompt(markdown), aiSelection)
                   .catch(error => { throw new Error(aiErrorText(t, error)) })
                   .then(payload => { markEdited(payload.text); return payload }), { success: t('polishedOk') })
-              }, busy ? t('processing') : t('formal'))),
+              }, locked ? t('processing') : t('formal'))),
             React.createElement('div', { className: 'tod-md-actions-preview' },
               React.createElement(Button, {
                 type: 'button', variant: 'primary', size: 'sm',
-                disabled: busy || !hasPreview,
+                disabled: locked || !hasPreview,
                 onClick: () => controller?.choose?.('arrange')
               }, t('sendArrange'))),
             React.createElement(DisclosureRow, {
@@ -1514,6 +1526,12 @@ export function ArrangeView({
           onClick: () => run(() => request('POST', '/api/plugin/taichi_official_doc/markdown/download', {
             model: layoutModel || previewModel, type: previewModel?.type, layout: config
           }).then(download), { success: t('downloadedOk') })
+        })),
+      React.createElement(Tooltip, { label: t('printPdf'), side: 'bottom' },
+        React.createElement(Button, {
+          type: 'button', variant: 'outline', size: 'sm', 'aria-label': t('printPdf'),
+          icon: React.createElement(PrintGlyph, { size: 16 }),
+          onClick: () => printA4(previewRef.current)
         })))
   },
     React.createElement('div', { className: 'tod-split' },

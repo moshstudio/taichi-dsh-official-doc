@@ -75,6 +75,25 @@ export function ZoomGlyph({ kind = 'plus', size = 16 }) {
   }, React.createElement('path', { d: path }))
 }
 
+/** 打印：线框打印机图标。 */
+export function PrintGlyph({ size = 16 }) {
+  const React = require('react')
+  return React.createElement('svg', {
+    width: size,
+    height: size,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.6,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true
+  },
+    React.createElement('path', { d: 'M4.5 5.5V2.75h7V5.5' }),
+    React.createElement('path', { d: 'M4.5 11.5H3.25A1.25 1.25 0 0 1 2 10.25V7.25A1.25 1.25 0 0 1 3.25 6h9.5A1.25 1.25 0 0 1 14 7.25v3A1.25 1.25 0 0 1 12.75 11.5H11.5' }),
+    React.createElement('path', { d: 'M4.5 9.5h7v3.75h-7z' }))
+}
+
 /** 带 Tooltip 的方形图标按钮，供缩放等工具条复用。 */
 export function IconToolButton({ Button, label, icon, onClick, variant = 'ghost', disabled, pressed, className }) {
   const React = require('react')
