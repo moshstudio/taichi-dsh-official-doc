@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import Schema from "@deepseek-ai/schemastery";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { parse } from "yaml";
 // dsh/zip.js
@@ -3533,220 +3534,250 @@ function safeJobId(value) {
 }
 // dsh/index.js
 const name = "taichi-dsh-official-doc";
-const inject = ["connection"];
+const Config = Schema.object({ root: Schema.string().required() });
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+function routeDisposer(ctx, dispose, path) {
+	if (typeof dispose === "function") return dispose;
+	ctx.logger?.warn?.("taichi-dsh-official-doc: webServer.register for %s did not return a disposer", path);
+	return () => {
+		ctx.logger?.warn?.("taichi-dsh-official-doc: route %s stayed registered after disable", path);
+	};
+}
+function writeJson(res, status, payload) {
+	const body = JSON.stringify(payload);
+	res.writeHead(status, {
+		"content-type": "application/json; charset=utf-8",
+		"cache-control": "no-store"
+	});
+	res.end(body);
+}
 function apply(ctx, config) {
-	const root = typeof config?.root === "string" ? config.root : join(PACKAGE_ROOT, "data");
-	const routes = [
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/check",
-			(body) => check(root, body)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/job",
-			(_body, request) => getJob(root, request)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/fix",
-			(body) => fix(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/dark-bid",
-			(body) => darkBid(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/dark-bid/redact",
-			(body) => darkBidRedact(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/markdown",
-			(body) => markdownDownload(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/markdown/preview",
-			(body) => markdownPreview(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/markdown/download",
-			(body) => markdownDownload(root, body)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/templates",
-			() => listTemplates(PACKAGE_ROOT, root)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/save",
-			(body) => saveTemplate(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/create",
-			(body) => saveTemplate(root, body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/extract",
-			(body) => extractTemplate(body)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/apply",
-			(body) => applyTemplate(PACKAGE_ROOT, root, body)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/templates/rule",
-			(_body, request) => getTemplateRules(PACKAGE_ROOT, root, request)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/rules",
-			(body) => updateTemplateRules(PACKAGE_ROOT, root, body?.id, body?.rules)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/templates/delete",
-			(body) => deleteUserTemplate(root, body?.id)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/rules",
-			(_body, request) => listRules(PACKAGE_ROOT, root, request)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/rules/item",
-			(_body, request) => ruleItem(PACKAGE_ROOT, root, request)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/rules/import",
-			(body) => importRule(root, body?.key, body?.yaml_text)
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/rules/export",
-			(body) => exportRule(PACKAGE_ROOT, root, body?.key, body?.source_type || "all")
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/rules/delete",
-			(body) => deleteUserRule(root, body?.key)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/history",
-			() => listHistory(root)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/stats",
-			() => getStats(root)
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/types",
-			() => documentTypeList()
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/meta",
-			async () => ({
-				version: JSON.parse(await readFile(join(PACKAGE_ROOT, "package.json"), "utf8")).version,
-				rules: await availableRuleCount(PACKAGE_ROOT)
-			})
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/ai",
-			(body) => {
-				if (body?.action === "apply") return applyAiSuggestions(root, body);
-				const llm = tryGetService(ctx, "llm");
-				const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
-				return runAiAction(root, {
-					action: body?.action,
-					prompt: body?.prompt,
-					provider: body?.provider,
-					model: body?.model,
-					reasoningEffort: body?.reasoningEffort,
-					selection: body?.selection,
-					llm,
-					agentDefaultModel
-				});
-			}
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/ai/models",
-			async () => listAiCatalog({
-				llm: tryGetService(ctx, "llm"),
-				agentDefaultModel: tryGetService(ctx, "agentDefaultModel")
-			})
-		],
-		[
-			"POST",
-			"/api/plugin/taichi_official_doc/ai/models/select",
-			async (body) => {
-				const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
-				const catalog = await listAiCatalog({
+	if (typeof config?.root !== "string" || config.root === "") throw new TypeError("taichi-dsh-official-doc: config.root is required");
+	const root = config.root;
+	ctx.inject(["webServer"], (webCtx) => {
+		let disposed = false;
+		const routes = [
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/check",
+				(body) => check(root, body)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/job",
+				(_body, request) => getJob(root, request)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/fix",
+				(body) => fix(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/dark-bid",
+				(body) => darkBid(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/dark-bid/redact",
+				(body) => darkBidRedact(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/markdown",
+				(body) => markdownDownload(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/markdown/preview",
+				(body) => markdownPreview(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/markdown/download",
+				(body) => markdownDownload(root, body)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/templates",
+				() => listTemplates(PACKAGE_ROOT, root)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/save",
+				(body) => saveTemplate(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/create",
+				(body) => saveTemplate(root, body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/extract",
+				(body) => extractTemplate(body)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/apply",
+				(body) => applyTemplate(PACKAGE_ROOT, root, body)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/templates/rule",
+				(_body, request) => getTemplateRules(PACKAGE_ROOT, root, request)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/rules",
+				(body) => updateTemplateRules(PACKAGE_ROOT, root, body?.id, body?.rules)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/templates/delete",
+				(body) => deleteUserTemplate(root, body?.id)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/rules",
+				(_body, request) => listRules(PACKAGE_ROOT, root, request)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/rules/item",
+				(_body, request) => ruleItem(PACKAGE_ROOT, root, request)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/rules/import",
+				(body) => importRule(root, body?.key, body?.yaml_text)
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/rules/export",
+				(body) => exportRule(PACKAGE_ROOT, root, body?.key, body?.source_type || "all")
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/rules/delete",
+				(body) => deleteUserRule(root, body?.key)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/history",
+				() => listHistory(root)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/stats",
+				() => getStats(root)
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/types",
+				() => documentTypeList()
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/meta",
+				async () => ({
+					version: JSON.parse(await readFile(join(PACKAGE_ROOT, "package.json"), "utf8")).version,
+					rules: await availableRuleCount(PACKAGE_ROOT)
+				})
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/ai",
+				(body) => {
+					if (body?.action === "apply") return applyAiSuggestions(root, body);
+					const llm = tryGetService(ctx, "llm");
+					const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
+					return runAiAction(root, {
+						action: body?.action,
+						prompt: body?.prompt,
+						provider: body?.provider,
+						model: body?.model,
+						reasoningEffort: body?.reasoningEffort,
+						selection: body?.selection,
+						llm,
+						agentDefaultModel
+					});
+				}
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/ai/models",
+				async () => listAiCatalog({
 					llm: tryGetService(ctx, "llm"),
-					agentDefaultModel
-				});
-				const selection = await selectAiModel({
-					agentDefaultModel,
-					selection: body?.selection ?? body,
-					catalog
-				});
-				return {
-					selection,
-					synced: Boolean(agentDefaultModel?.saveSelection),
-					catalog: {
-						...catalog,
+					agentDefaultModel: tryGetService(ctx, "agentDefaultModel")
+				})
+			],
+			[
+				"POST",
+				"/api/plugin/taichi_official_doc/ai/models/select",
+				async (body) => {
+					const agentDefaultModel = tryGetService(ctx, "agentDefaultModel");
+					const catalog = await listAiCatalog({
+						llm: tryGetService(ctx, "llm"),
+						agentDefaultModel
+					});
+					const selection = await selectAiModel({
+						agentDefaultModel,
+						selection: body?.selection ?? body,
+						catalog
+					});
+					return {
 						selection,
-						default: selection
+						synced: Boolean(agentDefaultModel?.saveSelection),
+						catalog: {
+							...catalog,
+							selection,
+							default: selection
+						}
+					};
+				}
+			],
+			[
+				"GET",
+				"/api/plugin/taichi_official_doc/preview",
+				(_body, request) => previewJob(root, request)
+			]
+		];
+		for (const [method, path, handle] of routes) webCtx.effect(() => {
+			return routeDisposer(ctx, webCtx.webServer.register({
+				kind: "exact",
+				path,
+				async handler(req, res) {
+					if (disposed) return;
+					if (req.method !== method) {
+						if (disposed || res.headersSent) return;
+						writeJson(res, 405, { error: "方法不被允许" });
+						return;
 					}
-				};
-			}
-		],
-		[
-			"GET",
-			"/api/plugin/taichi_official_doc/preview",
-			(_body, request) => previewJob(root, request)
-		]
-	];
-	for (const [method, path, handle] of routes) ctx.connection.fetch.register({
-		path,
-		methods: [method],
-		requestBody: "buffered",
-		async fetch(request) {
-			try {
-				const body = method === "GET" ? void 0 : await readBody(request);
-				const payload = await handle(body, request);
-				return Response.json(payload, { headers: { "cache-control": "no-store" } });
-			} catch (error) {
-				const message = error instanceof Error ? error.message : "处理失败";
-				return Response.json({ error: message }, {
-					status: 400,
-					headers: { "cache-control": "no-store" }
-				});
-			}
-		}
+					try {
+						const body = method === "GET" ? void 0 : await readJsonBody(req);
+						if (disposed) return;
+						const payload = await handle(body, req);
+						if (disposed || res.headersSent) return;
+						writeJson(res, 200, payload);
+					} catch (error) {
+						if (disposed || res.headersSent) return;
+						writeJson(res, 400, { error: error instanceof Error ? error.message : "处理失败" });
+					}
+				}
+			}), path);
+		}, `taichi-dsh-official-doc: ${path}`);
+		webCtx.effect(() => () => {
+			disposed = true;
+		}, "taichi-dsh-official-doc: requests");
 	});
 }
-async function readBody(request) {
-	if (!request?.json) return void 0;
+async function readJsonBody(req) {
+	const chunks = [];
+	for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+	if (chunks.length === 0) return void 0;
 	try {
-		return await request.json();
+		return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 	} catch {
 		return;
 	}
@@ -4005,4 +4036,4 @@ function previewDto(model) {
 function typeLabel(type) {
 	return documentTypeList().find((item) => item.id === type)?.name || "公文";
 }
-export { MAX_UPLOAD_BYTES, apply, inject, name };
+export { Config, MAX_UPLOAD_BYTES, apply, name };

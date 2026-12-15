@@ -13,7 +13,7 @@ export default defineConfig([
     target: 'node20',
     clean: false,
     dts: false,
-    deps: { neverBundle: ['@deepseek-ai/cordis'] }
+    deps: { neverBundle: ['@deepseek-ai/cordis', '@deepseek-ai/schemastery'] }
   },
   {
     name: 'client',
