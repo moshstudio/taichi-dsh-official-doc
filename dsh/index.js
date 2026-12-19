@@ -43,10 +43,19 @@ import {
 } from './store.js'
 
 export const name = 'taichi-dsh-official-doc'
+// root is optional so the shipped patch can stay a plain insert for market hot-mount.
 export const Config = Schema.object({
-  root: Schema.string().required()
+  root: Schema.string()
 })
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const PLUGIN_DATA_DIR = 'taichi-dsh-official-doc'
+
+function resolvePluginRoot(config) {
+  if (typeof config?.root === 'string' && config.root !== '') return config.root
+  const home = process.env.DSH_HOME
+  if (typeof home === 'string' && home !== '') return join(home, PLUGIN_DATA_DIR)
+  throw new TypeError('taichi-dsh-official-doc: config.root or DSH_HOME is required')
+}
 
 function routeDisposer(ctx, dispose, path) {
   if (typeof dispose === 'function') return dispose
@@ -66,10 +75,7 @@ function writeJson(res, status, payload) {
 }
 
 export function apply(ctx, config) {
-  if (typeof config?.root !== 'string' || config.root === '') {
-    throw new TypeError('taichi-dsh-official-doc: config.root is required')
-  }
-  const root = config.root
+  const root = resolvePluginRoot(config)
   // webServer 是可选注入：缺服务时路由不起，插件本身仍然 apply 成功。
   ctx.inject(['webServer'], webCtx => {
     let disposed = false

@@ -3534,8 +3534,15 @@ function safeJobId(value) {
 }
 // dsh/index.js
 const name = "taichi-dsh-official-doc";
-const Config = Schema.object({ root: Schema.string().required() });
+const Config = Schema.object({ root: Schema.string() });
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_DATA_DIR = "taichi-dsh-official-doc";
+function resolvePluginRoot(config) {
+	if (typeof config?.root === "string" && config.root !== "") return config.root;
+	const home = process.env.DSH_HOME;
+	if (typeof home === "string" && home !== "") return join(home, PLUGIN_DATA_DIR);
+	throw new TypeError("taichi-dsh-official-doc: config.root or DSH_HOME is required");
+}
 function routeDisposer(ctx, dispose, path) {
 	if (typeof dispose === "function") return dispose;
 	ctx.logger?.warn?.("taichi-dsh-official-doc: webServer.register for %s did not return a disposer", path);
@@ -3552,8 +3559,7 @@ function writeJson(res, status, payload) {
 	res.end(body);
 }
 function apply(ctx, config) {
-	if (typeof config?.root !== "string" || config.root === "") throw new TypeError("taichi-dsh-official-doc: config.root is required");
-	const root = config.root;
+	const root = resolvePluginRoot(config);
 	ctx.inject(["webServer"], (webCtx) => {
 		let disposed = false;
 		const routes = [

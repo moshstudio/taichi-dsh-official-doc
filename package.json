@@ -1,6 +1,6 @@
 {
   "name": "taichi-dsh-official-doc",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Official-document workspace for DSH Desktop: dashboard, format checks, Markdown drafting, review, dark-bid scan, and templates.",
   "license": "MIT",
   "type": "module",

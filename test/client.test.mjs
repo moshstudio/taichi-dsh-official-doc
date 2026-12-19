@@ -174,6 +174,7 @@ function stubDomAndReact() {
       append(...items) {
         for (const item of items) this.insertBefore(item, null)
       },
+      appendChild(item) { return this.insertBefore(item, null) },
       insertBefore(item, before) {
         item.parentElement = this
         const index = before ? this.children.indexOf(before) : -1
@@ -191,6 +192,14 @@ function stubDomAndReact() {
       querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null },
       matches(selector) {
         if (selector === 'button') return this.tag === 'button'
+        const tagged = selector.match(/^([a-z0-9-]+)?\[([^\]=]+)(?:=["']?([^"'\]]+)["']?)?\]$/i)
+        if (tagged) {
+          if (tagged[1] && this.tag !== tagged[1]) return false
+          const name = tagged[2]
+          if (!(name in this.attributes) && !(name === 'data-plugin-css' && this.dataset.pluginCss)) return false
+          if (tagged[3] == null) return true
+          return this.attributes[name] === tagged[3] || this.dataset.pluginCss === tagged[3]
+        }
         const attribute = selector.match(/^\[([^\]=]+)/)?.[1]
         return attribute ? attribute in this.attributes : false
       },
@@ -203,20 +212,40 @@ function stubDomAndReact() {
   }
   const html = element('html')
   const body = element('body')
-  const head = { appendChild() {}, children: [] }
+  const head = element('head')
+  const listeners = new Map()
+  globalThis.window = globalThis
   globalThis.document = {
     head, body, documentElement: html,
-    addEventListener() {},
-    removeEventListener() {},
-    createElement: tag => element(tag),
+    listeners,
+    addEventListener(type, listener) {
+      const list = listeners.get(type) ?? new Set()
+      list.add(listener)
+      listeners.set(type, list)
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener)
+    },
+    createElement: tag => {
+      const node = element(tag)
+      node.dataset = new Proxy(node.dataset, {
+        set(target, key, value) {
+          target[key] = value
+          if (key === 'pluginCss') node.attributes['data-plugin-css'] = String(value)
+          if (key === 'plugin') node.attributes['data-plugin'] = String(value)
+          return true
+        }
+      })
+      return node
+    },
     createElementNS: () => element('svg'),
-    querySelectorAll: selector => walk(body).concat(walk(html)).filter(node => node.matches(selector)),
+    querySelectorAll: selector => walk(head).concat(walk(body), walk(html)).filter(node => node.matches(selector)),
     querySelector: selector => document.querySelectorAll(selector)[0] ?? null,
     dispatchEvent() { return true }
   }
   globalThis.MutationObserver = class {
     observe() {}
-    disconnect() {}
+    disconnect() { this.disconnected = true }
   }
   globalThis.require = name => {
     if (name === 'react') return {
@@ -337,6 +366,70 @@ test('公文栏目覆盖宿主侧栏，不占用 sidebar.workspaces', () => {
   assert.equal(document.querySelector(HOST_SELECTOR)?.parentElement, region)
   assert.equal(html.hasAttribute('data-tod-active'), false)
   release()
+})
+
+test('停用客户端插件时撤掉样式、首页监听、侧栏覆盖和槽位', () => {
+  stubDomAndReact()
+  const html = document.documentElement
+  const region = document.createElement('div')
+  const column = document.createElement('div')
+  const anchor = document.createElement('div')
+  anchor.setAttribute('data-slot', 'sidebar.workspaces')
+  anchor.setAttribute('style', 'display: contents')
+  region.append(anchor)
+  const scroll = document.createElement('div')
+  scroll.setAttribute('data-sidebar-scrollport', '')
+  scroll.append(region)
+  column.append(scroll)
+  const shell = document.createElement('div')
+  const footer = document.createElement('div')
+  footer.setAttribute('data-slot', 'sidebar.settings')
+  footer.setAttribute('style', 'display: contents')
+  shell.append(column)
+  column.append(footer)
+  document.body.append(shell)
+
+  const effects = []
+  const slots = []
+  const slotDisposers = []
+  const ctx = {
+    locale: { register: () => () => {}, bind: () => key => key === 'name' ? '公文' : key },
+    slots: {
+      inject: (_name, register) => {
+        const dispose = register()
+        if (typeof dispose === 'function') slotDisposers.push(dispose)
+      },
+      register: (descriptor, component) => {
+        const item = { descriptor, component }
+        slots.push(item)
+        return () => {
+          const index = slots.indexOf(item)
+          if (index >= 0) slots.splice(index, 1)
+        }
+      }
+    },
+    get: () => null,
+    effect(callback, label) {
+      const dispose = callback()
+      effects.push({ label, dispose: typeof dispose === 'function' ? dispose : () => {} })
+    }
+  }
+  apply(ctx)
+  assert.equal(document.querySelector('style[data-plugin-css="taichi-dsh-official-doc"]') != null, true)
+  assert.equal((document.listeners.get('dsh-activity-home') ?? new Set()).size, 1)
+  assert.equal(slots.length, 2)
+  const controller = slots[0].descriptor.inject().controller
+  controller.open()
+  assert.equal(document.querySelector(HOST_SELECTOR)?.parentElement, region)
+  assert.equal(html.hasAttribute('data-tod-active'), true)
+
+  for (const item of effects.splice(0).reverse()) item.dispose()
+  for (const dispose of slotDisposers.splice(0).reverse()) dispose()
+  assert.equal(document.querySelector('style[data-plugin-css="taichi-dsh-official-doc"]'), null)
+  assert.equal((document.listeners.get('dsh-activity-home') ?? new Set()).size, 0)
+  assert.equal(document.querySelector(HOST_SELECTOR), null)
+  assert.equal(html.hasAttribute('data-tod-active'), false)
+  assert.equal(slots.length, 0)
 })
 
 function walk(node) {

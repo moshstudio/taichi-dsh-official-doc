@@ -1,14 +1,57 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { apply } from '../dsh/index.js'
 import { openPluginHost } from './plugin-host.mjs'
 
 const PREVIEW = '/api/plugin/taichi_official_doc/preview'
 const CHECK = '/api/plugin/taichi_official_doc/check'
 
-test('缺少 config.root 时 apply 直接失败', () => {
+test('bundle patch 是纯 insert，可供市场热挂载', async () => {
+  const patchText = await readFile(join(fileURLToPath(new URL('..', import.meta.url)), 'cordis.patch.yml'), 'utf8')
+  assert.equal(patchText.includes('config:'), false)
+  assert.equal(patchText.includes('!!js'), false)
+  assert.match(patchText, /id: taichi-dsh-official-doc/)
+  assert.match(patchText, /name: taichi-dsh-official-doc/)
+})
+
+test('缺少 config.root 且没有 DSH_HOME 时 apply 直接失败', () => {
+  const previousHome = process.env.DSH_HOME
   const host = openPluginHost({ services: { webServer: { register: () => () => {} } } })
-  assert.throws(() => apply(host.ctx, {}), /config\.root is required/)
+  try {
+    delete process.env.DSH_HOME
+    assert.throws(() => apply(host.ctx, {}), /config\.root or DSH_HOME is required/)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
+})
+
+test('没有 config.root 时用 DSH_HOME 下的插件数据目录', () => {
+  const previousHome = process.env.DSH_HOME
+  const live = new Map()
+  const host = openPluginHost({
+    services: {
+      webServer: {
+        register(route) {
+          live.set(route.path, route)
+          return () => { live.delete(route.path) }
+        }
+      }
+    }
+  })
+  try {
+    process.env.DSH_HOME = join('tmp-dsh-home')
+    apply(host.ctx, {})
+    assert.equal(live.has(CHECK), true)
+    host.disable()
+    assert.equal(live.size, 0)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+  }
 })
 
 test('webServer 未注入时 apply 不抛错，也不注册路由', () => {
